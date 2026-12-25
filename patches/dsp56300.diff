@@ -1,0 +1,2321 @@
+diff --git a/source/dsp56kEmu/dsp.cpp b/source/dsp56kEmu/dsp.cpp
+index 48d1cbc0..01481853 100644
+--- a/source/dsp56kEmu/dsp.cpp
++++ b/source/dsp56kEmu/dsp.cpp
+@@ -3,8 +3,10 @@
+ #include "dsp.h"
+ 
+ #include <iomanip>
++#include <cmath>
+ #include <cstring>
+ #include <cstdio>
++#include <cstdlib>
+ 
+ #include "registers.h"
+ #include "types.h"
+@@ -40,8 +42,413 @@ namespace dsp56k
+ {
+ 	constexpr bool g_traceSupported = false;
+ 
++	// ---- PODSCHENE HARNESS TRACE HOOK (patch: periph-trace.diff) ----------------
++	bool								g_periphTraceEnabled = false;
++	std::map<TWord, PeriphTraceStat>	g_periphTraceStats;
++	PeriphTraceEntry					g_periphTraceRing[256] = {};
++	uint32_t							g_periphTraceRingPos = 0;
++	void								(*g_hostService)() = nullptr;
++	bool								g_memTraceEnabled = false;
++	std::vector<MemTraceEntry>			g_memTrace;
++
++	static void tracePeriphAccess(const TWord _addr, const TWord _value, const EMemArea _area, const bool _write, const TWord _pc, const uint64_t _ictr)
++	{
++		auto& s = g_periphTraceStats[_addr];
++		if (!s.reads && !s.writes)
++			s.firstIctr = _ictr;
++		s.lastIctr = _ictr;
++		if (_write)
++		{
++			if (!s.writes)
++				s.firstWrite = _value;
++			s.writes++;
++			s.lastWrite = _value;
++		}
++		else
++		{
++			s.reads++;
++			s.lastRead = _value;
++		}
++
++		auto& e = g_periphTraceRing[g_periphTraceRingPos++ & 255];
++		e.ictr = _ictr;
++		e.pc = _pc;
++		e.addr = _addr;
++		e.value = _value;
++		e.area = static_cast<uint8_t>(_area);
++		e.write = _write ? 1 : 0;
++	}
++	// ---------------------------------------------------------------------------
++
++	// PODSCHEME: see g_paceLongInterrupts in dsp.h
++	bool g_paceLongInterrupts = false;
++
++	// PODSCHEME (Option C4 step 2): see g_interruptPriorities in dsp.h
++	bool g_interruptPriorities = false;
++
++	/*	PODSCHEME (Option C5 step 3): stress statistics, additive and cheap. The nesting depth is
++		the number of long-interrupt frames on the stack (one per `jsr` in a vector, one per
++		`rti`); the SHI handler's duration is the DSP cycles between the entry of the SHI receive
++		interrupt and the `rti` that ends it, which on the POD is the frame whose SR mask is 1
++		(the SHI is IPL 0, so its long entry leaves mask 1; anything that runs inside it is at a
++		higher level and restores mask 1 when it returns).
++	*/
++	uint64_t	g_interruptEntryCount[256] = {};
++
++	// PODSCHEME (Option C20): see the declaration; JitBlockChain::emit() accumulates here
++	uint64_t	g_jitCompileUs = 0;
++	uint64_t	g_jitCompileCount = 0;
++
++	uint32_t	g_interruptNesting = 0;
++	uint32_t	g_interruptNestingMax = 0;
++	uint64_t	g_shiHandlerCyclesMax = 0;
++	uint64_t	g_shiEntryCycles = 0;
++	uint64_t	g_shiHandlerCount = 0;
++
++	void dspRtiStats(DSP* _dsp, const TWord) noexcept
++	{
++		if(!g_interruptPriorities || !g_interruptNesting)
++			return;
++
++		if(_dsp->interruptMask() == 1 && g_shiEntryCycles)
++		{
++			const auto duration = _dsp->getCycles() - g_shiEntryCycles;
++			if(duration > g_shiHandlerCyclesMax)
++				g_shiHandlerCyclesMax = duration;
++			++g_shiHandlerCount;
++			g_shiEntryCycles = 0;
++		}
++		--g_interruptNesting;
++	}
++
+ 	Jumptable g_jumptable;
+ 
++	/*	PODSCHEME (Option C23): the saturation census. POD_LIMIT_CENSUS=<path> counts, per PC and
++		per kind, the places where the core can clamp or rescale a transfer, so an "extra
++		saturation" in the emulator shows up as a hot PC:
++			kMoveLimit - limit_transfer() clamped a data move (CCR_L set)
++			kSmSat     - limit_arithmeticSaturation() clamped (SM mode; not reached by this program)
++			kScale     - getA/getB applied the S1:S0 scaling (a shift, recorded for the context)
++			kRound     - alu_rnd() executed (rnd/macr/mpyr, the RM mode is recorded too)
++			kExec      - the instruction ran (the denominator for "how often does it clamp")
++		Plus the S1:S0 state at each clamp and the SR's SM/SA at each clamp. Interpreter only: the
++		JIT has its own inlined copies of these paths. Written at process exit; off by default.
++	*/
++	namespace
++	{
++		struct Census
++		{
++			static constexpr int kPcs = 0x800;			// the engine program is P:0..0x4F6
++			uint64_t	cnt[kCensusKinds][kPcs] = {};
++			uint64_t	s1s0[4][kPcs] = {};				// scaling mode at a move-limit clamp
++			uint64_t	smSa[4] = {};					// SM/SA at a move-limit clamp
++			uint64_t	roundRm[2] = {};
++			/*	Option C24: the per-frame clamp histogram. The session's question is *when*
++				P:0245 clamps (which staircase step), not how often overall, so the clamps there
++				are bucketed by engine frame. The frame counter counts executions of P:009A, the
++				ESAI receive handler that starts the program's frame; a bucket is 64 frames
++				(2.05 ms) and there are 8192 of them (16.8 s).
++			*/
++			static constexpr int kHistBuckets = 8192;
++			static constexpr int kHistShift = 6;
++			uint64_t	frameNo = 0;
++			uint64_t	histP245[kHistBuckets] = {};
++			bool		on = false;
++			std::string	path;
++
++			Census()
++			{
++				const char* v = std::getenv("POD_LIMIT_CENSUS");
++				if (v && *v)
++				{
++					on = true;
++					path = v;
++					std::fprintf(stderr, "[census] POD_LIMIT_CENSUS=%s: per-PC saturation census "
++					                     "on (interpreter only)\n", v);
++				}
++			}
++			~Census() { dump(); }
++			void dump();
++		};
++
++		Census& census()
++		{
++			static Census c;
++			return c;
++		}
++
++		void Census::dump()
++		{
++			if (!on) return;
++			std::FILE* f = std::fopen(path.c_str(), "wb");
++			if (!f) return;
++			std::fprintf(f, "# Option C23 saturation census, per PC (interpreter only)\n");
++			std::fprintf(f, "# kinds: exec moveLimit smSat scale round s1s0-at-limit-quadrants\n");
++			std::fprintf(f, "# pc exec moveLimit smSat scale round s1s0_00 s1s0_01 s1s0_10 s1s0_11\n");
++			uint64_t tot[kCensusKinds] = {};
++			for (int k = 0; k < kCensusKinds; ++k)
++				for (int pc = 0; pc < kPcs; ++pc) tot[k] += cnt[k][pc];
++			for (int pc = 0; pc < kPcs; ++pc)
++			{
++				if (!cnt[kCensusExec][pc] && !cnt[kCensusMoveLimit][pc] && !cnt[kCensusScale][pc] &&
++				    !cnt[kCensusRound][pc] && !cnt[kCensusSmSat][pc])
++					continue;
++				std::fprintf(f, "%06X %llu %llu %llu %llu %llu %llu %llu %llu %llu\n", pc,
++				             (unsigned long long)cnt[kCensusExec][pc],
++				             (unsigned long long)cnt[kCensusMoveLimit][pc],
++				             (unsigned long long)cnt[kCensusSmSat][pc],
++				             (unsigned long long)cnt[kCensusScale][pc],
++				             (unsigned long long)cnt[kCensusRound][pc],
++				             (unsigned long long)s1s0[0][pc], (unsigned long long)s1s0[1][pc],
++				             (unsigned long long)s1s0[2][pc], (unsigned long long)s1s0[3][pc]);
++			}
++			std::fprintf(f, "# totals: exec %llu moveLimit %llu smSat %llu scale %llu round %llu\n",
++			             (unsigned long long)tot[kCensusExec],
++			             (unsigned long long)tot[kCensusMoveLimit],
++			             (unsigned long long)tot[kCensusSmSat],
++			             (unsigned long long)tot[kCensusScale],
++			             (unsigned long long)tot[kCensusRound]);
++			std::fprintf(f, "# at moveLimit: SM/SA = 00 %llu, 01 %llu, 10 %llu, 11 %llu | round RM 0 %llu 1 %llu\n",
++			             (unsigned long long)smSa[0], (unsigned long long)smSa[1],
++			             (unsigned long long)smSa[2], (unsigned long long)smSa[3],
++			             (unsigned long long)roundRm[0], (unsigned long long)roundRm[1]);
++			// Option C24: when P:0245 clamped, 64 frames per bucket (the staircase timeline)
++			std::fprintf(f, "# clamp histogram at P:0245, per 64-frame bucket (bucket 0 = DSP start),"
++			                " frames: clamps\n");
++			bool any = false;
++			for (int b = 0; b < kHistBuckets; ++b)
++			{
++				if (!histP245[b]) continue;
++				if (!any) { any = true; std::fprintf(f, "# hist\n"); }
++				std::fprintf(f, "%d %llu\n", b * (1 << kHistShift), (unsigned long long)histP245[b]);
++			}
++			std::fclose(f);
++			std::fprintf(stderr, "[census] wrote %s: %llu exec, %llu moveLimit, %llu smSat, "
++			                     "%llu scale, %llu round\n", path.c_str(),
++			             (unsigned long long)tot[kCensusExec],
++			             (unsigned long long)tot[kCensusMoveLimit],
++			             (unsigned long long)tot[kCensusSmSat],
++			             (unsigned long long)tot[kCensusScale],
++			             (unsigned long long)tot[kCensusRound]);
++		}
++
++	}
++
++	bool censusEnabled()
++	{
++		return census().on;
++	}
++
++	/*	Option C23 Step 2: POD_LIMIT_OFF_PC=0x10d,0x10e,... - the limiter is bypassed at those PCs
++		(limit_transfer transfers bits 47..24 instead of saturating). Diagnostic only: it is the
++		on/off demonstration for the census, not a claim about the chip. Off by default. */
++	bool limitOffAt( const TWord _pc )
++	{
++		static const auto table = []()
++		{
++			std::array<bool, 0x800> t{};
++			const char* v = std::getenv( "POD_LIMIT_OFF_PC" );
++			if( v && *v )
++			{
++				std::fprintf( stderr, "[census] POD_LIMIT_OFF_PC=%s: the limiter is bypassed there\n", v );
++				std::string s( v );
++				size_t p = 0;
++				while( p < s.size() )
++				{
++					const size_t q = s.find( ',', p );
++					const std::string item = s.substr( p, q == std::string::npos ? std::string::npos : q - p );
++					const unsigned long a = std::strtoul( item.c_str(), nullptr, 16 );
++					if( a < t.size() ) t[a] = true;
++					if( q == std::string::npos ) break;
++					p = q + 1;
++				}
++			}
++			return t;
++		}();
++		return table[ _pc & 0x7ff ];
++	}
++
++	void censusRecord(const int _kind, const TWord _pc, const bool _s1, const bool _s0,
++	                  const bool _sm, const bool _sa, const bool _rm)
++	{
++		{
++			Census& c = census();
++			if (!c.on) return;
++			const int pc = static_cast<int>(_pc & (Census::kPcs - 1));
++			++c.cnt[_kind][pc];
++			if (_kind == kCensusExec)
++			{
++				// Option C24: P:009A is the program's frame start (the ESAI receive handler)
++				if (pc == 0x009A) ++c.frameNo;
++			}
++			else if (_kind == kCensusMoveLimit)
++			{
++				++c.s1s0[(_s1 ? 2 : 0) | (_s0 ? 1 : 0)][pc];
++				++c.smSa[(_sm ? 1 : 0) | (_sa ? 2 : 0)];
++				if (pc == 0x0245 && (c.frameNo >> Census::kHistShift) < (uint64_t)Census::kHistBuckets)
++					++c.histP245[c.frameNo >> Census::kHistShift];
++			}
++			else if (_kind == kCensusRound)
++				++c.roundRm[_rm ? 1 : 0];
++		}
++	}
++
++	/*	PODSCHEME (Option C24): the post-shaper gain probe. POD_K2_DB=<dB> with POD_K2_AT=gate|shaper
++		scales one gain cell of the engine program by 10^(dB/20), in place, just before the
++		instruction that consumes it:
++			gate   - P:0244 "asl #3,b,b": B holds Y:1A3, the gain cell that feeds P:0245 (the
++			         post-shaper "limiter" site C23 localised); scaling B scales that cell.
++			shaper - P:01BF "move a,y:(r1)": the waveshaper's output, the positive control (the
++			         hook must move the audio when it targets a cell that is on the signal path).
++		Interpreter only (run with POD_INTERP_FROM): the JIT compiles the program and never calls
++		execOp, so the hook cannot reach it. Off by default: c24ProbeOn() is one bool load.
++	*/
++	namespace
++	{
++		struct Probe24
++		{
++			bool		on = false;
++			int			pc = -1;
++			int			reg = 0;			// 1 = A, 2 = B
++			double		gain = 1.0;
++			const char*	which = "off";
++
++			Probe24()
++			{
++				const char* db = std::getenv("POD_K2_DB");
++				if (!db || !*db)
++					return;
++				const char* at = std::getenv("POD_K2_AT");
++				const std::string t = at && *at ? at : "gate";
++				gain = std::pow(10.0, std::atof(db) / 20.0);
++				if (t == "gate")		{ pc = 0x0244; reg = 2; which = "Y:1A3 (gate cell)"; }
++				else if (t == "shaper")	{ pc = 0x01BF; reg = 1; which = "shaper output"; }
++				else
++				{
++					std::fprintf(stderr, "[c24] unknown POD_K2_AT=%s (gate|shaper)\n", t.c_str());
++					return;
++				}
++				on = gain != 1.0;
++				std::fprintf(stderr, "[c24] probe: scaling %s by %s dB (%.6f) at P:%06X, interpreter%s\n",
++				             which, db, gain, pc, on ? "" : " [0 dB: inert]");
++			}
++		};
++
++		Probe24& probe24()
++		{
++			static Probe24 p;
++			return p;
++		}
++	}
++
++	bool c24ProbeOn()
++	{
++		return probe24().on;
++	}
++
++	void c24ProbeApply(const TWord _pc, int64_t& _a, int64_t& _b)
++	{
++		const Probe24& p = probe24();
++		if (static_cast<int>(_pc) != p.pc)
++			return;
++		int64_t& v = p.reg == 1 ? _a : _b;
++		// the accumulator is left-aligned; a double round-off here is ~4 LSB of 2^55, i.e. 1e-9 of
++		// full scale - far below the model's 24-bit audio, and the 0 dB case is skipped outright
++		v = static_cast<int64_t>(std::llround(static_cast<double>(v) * p.gain));
++	}
++
++	/*	PODSCHEME (Option C19): the interrupt-delivery probe. Read the env once; every event site
++		guards with intTraceActive(), which is a bool test plus a program-word compare while the
++		tag is set.
++	*/
++	namespace
++	{
++		struct IntTraceState
++		{
++			bool	on		= false;
++			TWord	vec		= 0x44;
++			TWord	tag		= 0;
++			long	maxLines= 6000;
++			long	lines	= 0;
++			IntTraceState()
++			{
++				const char* v = std::getenv("POD_INT_TRACE");
++				if (v && *v)
++				{
++					on = true;
++					vec = static_cast<TWord>(std::strtoul(v, nullptr, 16));
++				}
++				if ((v = std::getenv("POD_INT_TRACE_TAG")) != nullptr)
++					tag = static_cast<TWord>(std::strtoul(v, nullptr, 16));
++				if ((v = std::getenv("POD_INT_TRACE_MAX")) != nullptr)
++				{
++					const long m = std::strtol(v, nullptr, 10);
++					if (m > 0)
++						maxLines = m;
++				}
++			}
++		};
++		IntTraceState g_intTrace;
++
++		const char* intFuncName(const DSP& _dsp)
++		{
++			const auto f = _dsp.getInterruptFunc();
++			if (f == &dspExecInterrupts)				return "interrupts";
++			if (f == &dspExecNop)						return "nop";
++			if (f == &dspExecDefaultPreventInterrupt)	return "defaultPrevent";
++			if (f == _dsp.getExecPeripheralsFunc())		return "peripherals";
++			return "other";
++		}
++	}
++
++	bool intTraceIsVector(const TWord _vba)
++	{
++		return g_intTrace.on && _vba == g_intTrace.vec;
++	}
++
++	bool intTraceEnabled()
++	{
++		return g_intTrace.on;
++	}
++
++	void dspRtiTrace(DSP* _dsp, const TWord) noexcept
++	{
++		if(intTraceVecPending(*_dsp))
++			intTraceLog(*_dsp, "rti-jit", Vba_SHI_Receive_FIFO_Not_Empty, 0, 0);
++	}
++
++	bool intTraceVecPending(const DSP& _dsp)
++	{
++		return intTraceActive(_dsp) && _dsp.hasPendingInterrupt(g_intTrace.vec);
++	}
++
++	bool intTraceActive(const DSP& _dsp)
++	{
++		if (!g_intTrace.on || g_intTrace.lines >= g_intTrace.maxLines)
++			return false;
++		if (g_intTrace.tag && _dsp.memory().get(MemArea_P, 1) != g_intTrace.tag)
++			return false;
++		return true;
++	}
++
++	void intTraceLog(DSP& _dsp, const char* _what, const TWord _vba, int _a, int _b)
++	{
++		// the wait lines repeat once per audio frame once the bug is there; keep a handful for
++		// the record and leave the line budget to the events that change state
++		static long waitLines = 0;
++		if (_what[0] == 'w' && ++waitLines > 40)
++			return;
++		++g_intTrace.lines;
++		std::fprintf(stderr, "[it] %llu pc=%06X sr=%06X mode=%d func=%-14s %s vba=%02X a=%d b=%d ring=%u def=%u\n",
++			static_cast<unsigned long long>(_dsp.getCycles()),
++			static_cast<unsigned>(_dsp.getPC().toWord()),
++			static_cast<unsigned>(_dsp.getSR().toWord()),
++			static_cast<int>(_dsp.getProcessingMode()),
++			intFuncName(_dsp), _what, static_cast<unsigned>(_vba), _a, _b,
++			static_cast<unsigned>(_dsp.pendingInterruptCount()),
++			static_cast<unsigned>(_dsp.deferredInterruptCount()));
++	}
++
+ 	void dspExecDefaultPreventInterrupt(DSP* _dsp) noexcept
+ 	{
+ 		_dsp->execDefaultPreventInterrupt();
+@@ -123,7 +530,7 @@ namespace dsp56k
+ 		iprc(0);
+ 		iprp(0);
+ 
+-		// TODO: The Bus Control Register (BCR), the Address Attribute Registers (AAR3�AAR0) and the DRAM Control Register (DCR) are set to their initial values as described in Chapter 9, External Memory Interface (Port A). The initial value causes a maximum number of wait states to be added to every external memory access.
++		// TODO: The Bus Control Register (BCR), the Address Attribute Registers (AAR3ï¿½AAR0) and the DRAM Control Register (DCR) are set to their initial values as described in Chapter 9, External Memory Interface (Port A). The initial value causes a maximum number of wait states to be added to every external memory access.
+ 
+ 		reg.sp = TReg24(int(0));
+ 		reg.sc = TReg5(char(0));
+@@ -156,7 +563,129 @@ namespace dsp56k
+ 		m_jit.resetHW();
+ 	}
+ 
+-	void DSP::execInterrupts()
++	// PODSCHEME (Option C4, step 2): the priority level of an interrupt source.
++	//  - 3: the non-maskable core sources (vectors below IRQA) and the registered custom
++	//       interrupt callbacks (vectors at or above Vba_End)
++	//  - 0..2: from IPRP / IPRC, encoding of UM DSP56364 Table 4-2 (p. 4-6):
++	//       00 = interrupt disabled, 01 = IPL 0, 10 = IPL 1, 11 = IPL 2
++	//    IPRP (X:$FFFFFE, Fig. 4-2 p. 4-7): bits 1:0 = ESL (ESAI), bits 3:2 = SHL (SHI)
++	//    IPRC (X:$FFFFFF, Fig. 4-3 p. 4-7): IRQA bits 1:0, IRQB 4:3, IRQC 7:6, IRQD 10:9
++	//       (the third bit of each group is the interrupt mode, DMAn bits 12+2n .. 13+2n)
++	//  - -1: disabled (field 00)
++	//  A vector that no IPR field covers cannot occur on the DSP56364 (UM Table C-2 p. C-6
++	//  lists everything from $24 to $2F and from $50 upwards as reserved), but the core also
++	//  models the DAX, the timers and the HDI08 of other members of the family. Those keep
++	//  the priority the old hard-coded rule gave them, IPL 2 - ASSUMPTION, see the report.
++	int DSP::interruptPriority(const TWord _vba) const
++	{
++		if(_vba < Vba_IRQA || _vba >= Vba_End)
++			return 3;
++
++		const auto field = [](const TWord _reg, const int _shift)
++		{
++			const auto raw = (_reg >> _shift) & 3;
++			return raw ? static_cast<int>(raw) - 1 : -1;
++		};
++
++		if(_vba <= Vba_DMAchannel5)
++		{
++			// the 24-bit IPRC is one 2-bit priority field per core source
++			const TWord ipr = iprc();
++
++			switch(_vba)
++			{
++			case Vba_IRQA:			return field(ipr, 0);
++			case Vba_IRQB:			return field(ipr, 3);
++			case Vba_IRQC:			return field(ipr, 6);
++			case Vba_IRQD:			return field(ipr, 9);
++			default:
++				{
++					const auto dma = (static_cast<int>(_vba) - static_cast<int>(Vba_DMAchannel0)) >> 1;
++					return field(ipr, 12 + 2 * dma);
++				}
++			}
++		}
++
++		const TWord ipr = iprp();
++
++		if(_vba >= Vba_ESAI_Receive_Data && _vba <= Vba_ESAI_Transmit_Last_Slot)
++			return field(ipr, 0);		// ESL
++		if(_vba >= Vba_SHI_Transmit_Data && _vba <= Vba_SHI_Bus_Error)
++			return field(ipr, 2);		// SHL
++
++		return 2;						// not on the DSP56364, see above
++	}
++
++	// PODSCHEME (Option C4, step 2): the order in which interrupts of the same level are
++	// taken, UM DSP56364 Table C-3 "Interrupt Sources Priorities Within an IP" (p. C-7),
++	// highest first. IRQC is not in that table (the DSP56364 has no IRQC pin) and is placed
++	// after the documented sources; the sources the 56364 does not have keep the old
++	// behaviour in that they are all tied with the lowest documented one.
++	int DSP::interruptPriorityOrder(const TWord _vba) const
++	{
++		switch(_vba)
++		{
++		case Vba_IRQA:										return 0;
++		case Vba_IRQB:										return 1;
++		case Vba_IRQD:										return 2;
++		case Vba_DMAchannel0:								return 3;
++		case Vba_DMAchannel1:								return 4;
++		case Vba_DMAchannel2:								return 5;
++		case Vba_DMAchannel3:								return 6;
++		case Vba_DMAchannel4:								return 7;
++		case Vba_DMAchannel5:								return 8;
++		case Vba_ESAI_Receive_Data_With_Exception_Status:	return 9;
++		case Vba_ESAI_Receive_Even_Data:					return 10;
++		case Vba_ESAI_Receive_Data:							return 11;
++		case Vba_ESAI_Receive_Last_Slot:					return 12;
++		case Vba_ESAI_Transmit_Data_with_Exception_Status:	return 13;
++		case Vba_ESAI_Transmit_Last_Slot:					return 14;
++		case Vba_ESAI_Transmit_Even_Data:					return 15;
++		case Vba_ESAI_Transmit_Data:						return 16;
++		case Vba_SHI_Bus_Error:								return 17;
++		case Vba_SHI_Receive_Overrun_Error:					return 18;
++		case Vba_SHI_Transmit_Underrun_Error:				return 19;
++		case Vba_SHI_Receive_FIFO_Full:						return 20;
++		case Vba_SHI_Transmit_Data:							return 21;
++		case Vba_SHI_Receive_FIFO_Not_Empty:				return 22;
++		default:
++			// registered custom interrupts: after everything the manual documents, in
++			// vector order among themselves
++			return _vba >= Vba_End ? static_cast<int>(_vba) : 23;
++		}
++	}
++
++	// PODSCHEME (Option C4, step 2): move everything a producer queued into the deferred
++	// array the arbitration works on. Only the DSP thread calls this.
++	void DSP::drainPendingInterrupts()
++	{
++		TWord vba;
++		while(m_deferredCount.load(std::memory_order_relaxed) < MaxDeferredInterrupts
++			&& !m_pendingInterrupts.empty() && m_pendingInterrupts.try_pop_front(vba))
++		{
++			m_deferredInterrupts[m_deferredCount.load(std::memory_order_relaxed)] = vba;
++			m_deferredCount.fetch_add(1, std::memory_order_release);
++			if (intTraceActive(*this) && intTraceIsVector(vba))
++				intTraceLog(*this, "drain->deferred", vba, 0, 0);
++		}
++	}
++
++	void DSP::dropDeferredInterrupt(const size_t _index)
++	{
++		const auto count = m_deferredCount.load(std::memory_order_relaxed);
++		if(_index >= count)
++			return;
++		if (intTraceActive(*this) && intTraceIsVector(m_deferredInterrupts[_index]))
++			intTraceLog(*this, "drop", m_deferredInterrupts[_index], 0, 0);
++		m_deferredInterrupts[_index] = m_deferredInterrupts[count - 1];
++		m_deferredCount.store(static_cast<uint32_t>(count - 1), std::memory_order_release);
++	}
++
++	// PODSCHEME (Option C4, step 2): the interrupt handler with the priority model switched
++	// off - the core's behaviour before this round, kept verbatim so that g_interruptPriorities
++	// = false (the default) changes nothing for anything else that uses the library. It looks
++	// at the front of the queue only and uses the hard-coded levels of isInterruptMasked().
++	void DSP::execInterruptsLegacy()
+ 	{
+ 		const auto interrupt = m_pendingInterrupts.front();
+ 
+@@ -179,6 +708,24 @@ namespace dsp56k
+ 
+ 		const auto vba = interrupt;
+ 
++		// PODSCHEME: the SHI receive request is level triggered. The command handler
++		// polls HRNE for the remaining words of a transaction, so several host words
++		// can leave more than one queued request behind. Drop a request whose FIFO has
++		// already been drained instead of entering the handler with no word to read.
++		if(vba == Vba_SHI_Receive_FIFO_Not_Empty)
++		{
++			if(auto* p = dynamic_cast<Peripherals56362*>(perif[0]))
++			{
++				if(!p->getSHI().hasRxData())
++				{
++					m_pendingInterrupts.pop_front();
++					m_processingMode = Default;
++					m_interruptFunc = m_pendingInterrupts.empty() ? m_execPeripheralsFunc : &dspExecInterrupts;
++					return;
++				}
++			}
++		}
++
+ 		// A masked request stays pending until the mask allows it. The peripherals keep running meanwhile, as they do on
+ 		// the chip: firmware that masks interrupts and then waits for a peripheral flag waited forever otherwise
+ 		if(isInterruptMasked(vba))
+@@ -196,17 +743,129 @@ namespace dsp56k
+ 		execInterrupt(vba);
+ 	}
+ 
++	void DSP::execInterrupts()
++	{
++		if(!g_interruptPriorities)
++		{
++			execInterruptsLegacy();
++			return;
++		}
++
++		/*	PODSCHEME (Option C4, step 2): arbitration. The old code looked at the front of the
++			queue only, so a request whose level the SR mask forbids blocked every request
++			behind it - with a level-0 SHI request waiting, the level-2 ESAI request that
++			raised an audio-frame overrun was never taken. Now every pending request is looked
++			at: the highest unmasked level wins (UM Table 4-2: an interrupt is enabled by its
++			IPR field and taken when its level is >= the mask I1:I0, so mask 00 masks nothing
++			and mask 11 masks IPL 0..2), and among requests of the same level the order of
++			UM Table C-3 decides. Requests that may not be taken stay pending.
++		*/
++		drainPendingInterrupts();
++
++		size_t best = 0;
++		int bestPrio = -1, bestOrder = 0;
++
++		// PODSCHEME (Option C19): the probe logs a decision for the traced vector only when its masked
++		// state changes or when it is about to be taken, so a request that stays pending for the rest
++		// of the run does not flood the log.
++		static int traceVecMasked = -1;
++
++		for(size_t i = 0; i < m_deferredCount.load(std::memory_order_relaxed); )
++		{
++			const TWord vba = m_deferredInterrupts[i];
++
++			// PODSCHEME: the SHI receive request is level triggered. The command handler
++			// polls HRNE for the remaining words of a transaction, so several host words
++			// can leave more than one queued request behind. Drop a request whose FIFO has
++			// already been drained instead of entering the handler with no word to read.
++			if(vba == Vba_SHI_Receive_FIFO_Not_Empty)
++			{
++				if(auto* p = dynamic_cast<Peripherals56362*>(perif[0]))
++				{
++					if(!p->getSHI().hasRxData())
++					{
++						dropDeferredInterrupt(i);
++						continue;
++					}
++				}
++			}
++
++			if(!isInterruptMasked(vba))
++			{
++				const auto prio = interruptPriority(vba);
++				const auto order = interruptPriorityOrder(vba);
++
++				if(prio > bestPrio || (prio == bestPrio && order < bestOrder))
++				{
++					best = i;
++					bestPrio = static_cast<int>(prio);
++					bestOrder = order;
++				}
++				if(intTraceIsVector(vba) && traceVecMasked != 0)
++				{
++					traceVecMasked = 0;
++					if(intTraceActive(*this))
++						intTraceLog(*this, "scan-unmasked", vba, static_cast<int>(prio), static_cast<int>(order));
++				}
++			}
++			else if(intTraceIsVector(vba) && traceVecMasked != 1)
++			{
++				traceVecMasked = 1;
++				if(intTraceActive(*this))
++					intTraceLog(*this, "scan-masked", vba, 1, 0);
++			}
++			++i;
++		}
++
++		if(bestPrio < 0)
++		{
++			// A masked request stays pending until the mask allows it. The peripherals keep running meanwhile, as
++			// they do on the chip: firmware that masks interrupts and then waits for a peripheral flag waited
++			// forever otherwise
++			m_execPeripheralsFunc(this);
++			return;
++		}
++
++		const auto vba = m_deferredInterrupts[best];
++
++		if(vba >= Vba_End)
++		{
++			dropDeferredInterrupt(best);
++
++			m_customInterrupts[vba - Vba_End]();
++
++			m_processingMode = Default;
++			m_interruptFunc = hasQueuedInterrupts() ? &dspExecInterrupts : m_execPeripheralsFunc;
++			return;
++		}
++
++		// it is important that the processing mode is switched first before popping the vector to prevent a possible race condition in hasPendingInterrupt()
++		m_processingMode = FastInterrupt;
++		dropDeferredInterrupt(best);
++
++		if(intTraceIsVector(vba) && intTraceActive(*this))
++			intTraceLog(*this, "chosen", vba, static_cast<int>(interruptMask()), static_cast<int>(bestPrio));
++
++		execInterrupt(vba);
++	}
++
+ 	void DSP::execInterrupt(const TWord vba)
+ 	{
+ 		pcCurrentInstruction = vba;
+ 		m_processingMode = FastInterrupt;
++		m_lastInterruptVector = vba;	// PODSCHEME diagnostic (cosim --roe trace)
++		if(vba < 256)					// PODSCHEME (Option C6): ISR entries per vector
++			++g_interruptEntryCount[vba];
++
++		if(intTraceIsVector(vba) && intTraceActive(*this))
++			intTraceLog(*this, "take", vba, static_cast<int>(interruptMask()), static_cast<int>(interruptPriority(vba)));
+ 
+ #if DSP56300_DEBUGGER
+ 		if(m_debugger)
+ 			m_debugger->onExec(vba);
+ #endif
+ 
+-		if(g_useJIT)
++		if(g_useJIT && !m_forceInterpreter)
+ 		{
+ 			LOGJITPC(vba);
+ 			const auto pc = getPC();
+@@ -219,6 +878,35 @@ namespace dsp56k
+ 			}
+ 			else
+ 			{
++				/*	PODSCHEME (Option C5, step 1): the generated code of the vector (JitOps::jsr)
++					sets LongInterrupt and points m_interruptFunc at dspExecNop, so on this path the
++					mask was never raised and nothing could preempt the handler or step the
++					peripherals while it ran (the C3 overruns, and the reason --rt produced no
++					audio: the ESAI clock is starved for the whole handler). Do the two things the
++					interpreter path does, here at the block boundary that took the interrupt:
++					m_i1_i0 = min(IPL+1, 3) and m_interruptFunc = dspExecInterrupts.
++					The mask is only read by the C++ dispatch (isInterruptMasked), so no generated
++					code has to change; a compiled DO loop leaves at its next iteration boundary
++					while the interrupt function is dspExecInterrupts (JitBlock,
++					doLoopExitOnPendingInterrupt), which is what lets a nested request in.
++				*/
++				if(g_interruptPriorities)
++				{
++					const auto prio = interruptPriority(vba);
++					if(prio >= 0)
++						setInterruptMask(std::min(prio + 1, 3));
++					m_interruptFunc = &dspExecInterrupts;
++
++					// PODSCHEME (Option C6): the interpreter branch below counts the frame here;
++					// the JIT branch did not, so g_interruptNesting stayed 0 and dspRtiStats()
++					// returned early - the C5 stress statistics (nesting depth, SHI handler
++					// duration) were silently empty in --rt. Same bookkeeping, same condition.
++					++g_interruptNesting;
++					if(g_interruptNesting > g_interruptNestingMax)
++						g_interruptNestingMax = g_interruptNesting;
++					if(vba == Vba_SHI_Receive_FIFO_Not_Empty)
++						g_shiEntryCycles = getCycles();
++				}
+ 				m_jit.checkModeChange();
+ 			}
+ 		}
+@@ -256,15 +944,42 @@ namespace dsp56k
+ 
+ 				// 1.The PC (containing the return address) and the SR are stacked.
+ 				// 2.The Loop Flag is cleared.
+-				// 3.The Scaling mode bits (S[1�0]) in the Status Register (SR) are cleared.
++				// 3.The Scaling mode bits (S[1ï¿½0]) in the Status Register (SR) are cleared.
+ 				// 4.The Sixteen-bit Arithmetic (SA) mode bit is cleared.
+ 				// 5.The IPL is raised to disallow further interrupts of the same or lower levels.
+ 
+ 				// the interrupt control cycle clears the loop flags too, FV as well as LF
+ 				sr_clear(static_cast<CCRMask>(SR_S1 | SR_S0 | SR_SA | SR_LF | SR_FV));
+ 
++				if(g_interruptPriorities)
++				{
++					// PODSCHEME (Option C4, step 2): action 5 was missing. I1:I0 = min(IPL + 1, 3)
++					// masks this interrupt and every lower level (DSP56300 Family Manual 2.3.2.5
++					// and 2.3.2.8); `rti` restores the SR that the jsr stacked, so the mask of the
++					// preempted code comes back. The stacking happened inside that jsr, before
++					// this point, so the raised mask is not part of the stacked frame.
++					const auto prio = interruptPriority(vba);
++					if(prio >= 0)
++						setInterruptMask(std::min(prio + 1, 3));
++				}
++
+ 				m_processingMode = LongInterrupt;
+-				m_interruptFunc = &dspExecNop;
++				// PODSCHEME (Option C5, step 3): stress statistics
++				if(g_interruptPriorities)
++				{
++					++g_interruptNesting;
++					if(g_interruptNesting > g_interruptNestingMax)
++						g_interruptNestingMax = g_interruptNesting;
++					if(vba == Vba_SHI_Receive_FIFO_Not_Empty)
++						g_shiEntryCycles = getCycles();
++				}
++				// PODSCHEME (Option C4, step 2): a nop here meant that nothing could preempt a
++				// long interrupt, so a level-2 ESAI request waited behind a level-0 SHI handler
++				// that sits in a DO loop and the next audio frame overran. With the priority
++				// model on, the interrupt function keeps looking at the pending requests; one
++				// the raised mask forbids is not taken, and the peripherals are stepped from
++				// there instead, so the audio clock keeps running inside a long handler.
++				m_interruptFunc = g_interruptPriorities ? &dspExecInterrupts : &dspExecNop;
+ 			}
+ 			else
+ 			{
+@@ -279,10 +994,16 @@ namespace dsp56k
+ 	{
+ 		m_processingMode = Default;
+ 
+-		if(m_pendingInterrupts.empty())
+-			m_interruptFunc = m_execPeripheralsFunc;
+-		else
++		// the queue only: a full external ring is not a reason to enter the handler, the
++		// peripherals move those over (see hasQueuedInterrupts)
++		const bool queued = hasQueuedInterrupts();
++		if(intTraceVecPending(*this))
++			intTraceLog(*this, "execDefaultPrevent", static_cast<TWord>(g_intTrace.vec), queued ? 1 : 0,
++				static_cast<int>(m_deferredCount.load(std::memory_order_relaxed)));
++		if(queued)
+ 			m_interruptFunc = &dspExecInterrupts;
++		else
++			m_interruptFunc = m_execPeripheralsFunc;
+ 	}
+ 
+ 	void DSP::terminate()
+@@ -331,14 +1052,24 @@ namespace dsp56k
+ 		const TWord currentOp = pcCurrentInstruction;
+ 		const auto& opCache = m_opcodeCache[currentOp];
+ 
++		// Option C24: the post-shaper gain probe (one cached bool while it is off)
++		if(c24ProbeOn())
++			c24ProbeApply(currentOp, reg.a.var, reg.b.var);
++
+ 		exec_jump(opCache.op, op);
+ 
+ 		if(pcCurrentInstruction == currentOp)
+ 		{
+ 			++m_instructions;
+ 
+-			if constexpr(!g_useJIT)
+-				m_cycles += getOpcodeCycles(currentOp);
++			// Option C23: the census denominator (one cached bool while the census is off)
++			if(censusEnabled())
++				censusRecord(kCensusExec, currentOp, false, false, false, false, false);
++
++			// PODSCHEME: unconditional. In a JIT build the JIT accounts cycles per block and
++			// never comes through here, so this is only the interpreted path and it needs its
++			// cycles in a JIT build too (patches/core-patches.diff, interpreter parity).
++			m_cycles += getOpcodeCycles(currentOp);
+ 
+ 			if(g_traceSupported && pcCurrentInstruction == currentOp)
+ 				traceOp();
+@@ -523,7 +1254,7 @@ namespace dsp56k
+ 		sr_toggle( SR_FV, _loopcount == nullptr );
+ 		sr_set( SR_LF );
+ 
+-		if constexpr(!g_useJIT)
++		// PODSCHEME: unconditional, the JIT never reaches these (see execOp, patches/core-patches.diff)
+ 			m_cycles += getOpcodeCycles(pcCurrentInstruction);
+ 
+ 		++m_instructions;
+@@ -604,7 +1335,7 @@ namespace dsp56k
+ 		const auto lcBackup = reg.lc;
+ 		reg.lc.var = _loopCount;
+ 
+-		if constexpr(!g_useJIT)
++		// PODSCHEME: unconditional, the JIT never reaches these (see execOp, patches/core-patches.diff)
+ 			m_cycles += getOpcodeCycles(pcCurrentInstruction);
+ 
+ 		++m_instructions;
+@@ -631,7 +1362,7 @@ namespace dsp56k
+ 			--reg.lc.var;
+ 			(this->*func)(op);
+ 			++m_instructions;
+-			if constexpr(!g_useJIT)
++			// PODSCHEME: unconditional (see execOp, patches/core-patches.diff)
+ 				m_cycles += getOpcodeCycles(repeatedOpPC);
+ //			traceOp();
+ 		}
+@@ -1164,6 +1895,8 @@ namespace dsp56k
+ 
+ 	bool DSP::memWritePeriph( EMemArea _area, TWord _offset, TWord _value )
+ 	{
++		if (g_periphTraceEnabled)
++			tracePeriphAccess(_offset | 0xff0000, _value, _area, true, getPC().toWord(), getInstructionCounter());
+ 		perif[_area - MemArea_X]->write(_offset | 0xff0000, _value );
+ 		return true;
+ 	}
+@@ -1185,7 +1918,8 @@ namespace dsp56k
+ 				return;
+ 
+ 			m_opcodeCache[_addr].op = &DSP::op_ResolveCache;
+-			if constexpr(!g_useJIT)
++			// PODSCHEME: sized for the instances that interpret only, see clearOpcodeCache()
++			if(_addr < m_opcodeCycleCache.size())
+ 				m_opcodeCycleCache[_addr] = 0;
+ 
+ #if DSP56300_DEBUGGER
+@@ -1233,7 +1967,10 @@ namespace dsp56k
+ 
+ 	TWord DSP::memReadPeriph(EMemArea _area, TWord _offset, Instruction _inst) const
+ 	{
+-		return perif[_area - MemArea_X]->read(_offset | 0xff0000, _inst);
++		const TWord value = perif[_area - MemArea_X]->read(_offset | 0xff0000, _inst);
++		if (g_periphTraceEnabled)
++			tracePeriphAccess(_offset | 0xff0000, value, _area, false, getPC().toWord(), getInstructionCounter());
++		return value;
+ 	}
+ 	TWord DSP::memReadPeriphFFFF80(EMemArea _area, TWord _offset, Instruction _inst) const
+ 	{
+@@ -1354,7 +2091,7 @@ namespace dsp56k
+ 		d |= masked;
+ 
+ 		sr_toggle(CCRB_N, bitvalue<uint64_t, 47 + g_aluShift>(d));	// Set if bit 47 of the result is set
+-		sr_toggle(CCR_Z, masked == 0);					// Set if bits 47�24 of the result are 0
++		sr_toggle(CCR_Z, masked == 0);					// Set if bits 47ï¿½24 of the result are 0
+ 		sr_clear(CCR_V);								// Always cleared
+ 		//sr_s_update();								// Changed according to the standard definition
+ 		//sr_l_update_by_v();							// Changed according to the standard definition
+@@ -1402,7 +2139,11 @@ namespace dsp56k
+ 	{
+ 		// A source has one pending flag on the chip. While its request waits for the mask to drop, the peripherals keep
+ 		// running (see execInterrupts), and a source that raises it again does not queue a second one
+-		if(_interruptVectorAddress < Vba_End && isInterruptMasked(_interruptVectorAddress) && hasPendingInterrupt(_interruptVectorAddress))
++		const bool masked = _interruptVectorAddress < Vba_End && isInterruptMasked(_interruptVectorAddress);
++		if (intTraceActive(*this) && intTraceIsVector(static_cast<TWord>(_interruptVectorAddress)))
++			intTraceLog(*this, "inject", static_cast<TWord>(_interruptVectorAddress),
++				masked ? 1 : 0, masked ? (hasPendingInterrupt(static_cast<TWord>(_interruptVectorAddress)) ? 1 : 0) : -1);
++		if(masked && hasPendingInterrupt(_interruptVectorAddress))
+ 			return true;
+ 
+ 		queueInterrupt(_interruptVectorAddress);
+@@ -1413,8 +2154,11 @@ namespace dsp56k
+ 	{
+ 		m_pendingInterrupts.push_back({_vba});
+ 
+-		if(m_interruptFunc == m_execPeripheralsFunc)
++		const bool rearm = m_interruptFunc == m_execPeripheralsFunc;
++		if (rearm)
+ 			m_interruptFunc = &dspExecInterrupts;
++		if (intTraceActive(*this) && intTraceIsVector(_vba))
++			intTraceLog(*this, "queue", _vba, rearm ? 1 : 0, 0);
+ 	}
+ 
+ 	bool DSP::injectInterruptImmediate(const uint32_t _interruptVectorAddress)
+@@ -1432,6 +2176,19 @@ namespace dsp56k
+ 
+ 	bool DSP::isInterruptMasked(const TWord _vba) const
+ 	{
++		if(g_interruptPriorities)
++		{
++			// PODSCHEME (Option C4, step 2): the level of the source itself, from IPRP/IPRC,
++			// against the SR mask. A source whose field is 00 is disabled and is never taken.
++			// mask 00 masks nothing, 01 masks IPL 0, 10 masks IPL 0-1, 11 masks IPL 0-2, so a
++			// request is taken when its level is >= the mask (UM Table 4-2, and the note in
++			// CONTEXT_v4 section 9: mask 00 must accept IPL 0 or the boot hangs).
++			const auto prio = interruptPriority(_vba);
++			if(prio < 0)
++				return true;
++			return prio < interruptMask();
++		}
++
+ 		const auto prio = _vba < Vba_IRQA ? 3 : 2;
+ 		const auto minPrio = mr().var & 0x3;
+ 
+@@ -1453,7 +2210,8 @@ namespace dsp56k
+ 		// An interrupt is queued before it leaves the external ring: a host that polls both rings from its thread to
+ 		// know whether the DSP took everything it gave would otherwise find it in neither for a moment, for as long
+ 		// as the scheduler holds the DSP's thread there
+-		while(!m_pendingExternalInterrupts.empty() && m_pendingInterrupts.size() < m_pendingExternalInterrupts.capacity())
++		while(!m_pendingExternalInterrupts.empty()
++			&& m_pendingInterrupts.size() + m_deferredCount.load(std::memory_order_relaxed) < m_pendingExternalInterrupts.capacity())
+ 		{
+ 			queueInterrupt(m_pendingExternalInterrupts.front());
+ 			m_pendingExternalInterrupts.pop_front();
+@@ -1473,6 +2231,19 @@ namespace dsp56k
+ 
+ 	uint8_t DSP::getOpcodeCycles(const TWord _pc)
+ 	{
++		// PODSCHEME: an instance that runs on the JIT has no per-PC cache (see clearOpcodeCache).
++		// The interpreted path cannot run on one, so this only covers the moment an instance
++		// switches engines; it also keeps a stale instruction fetch from writing out of bounds.
++		if(_pc >= m_opcodeCycleCache.size())
++		{
++			static bool reported = false;
++			if(!reported)
++			{
++				reported = true;
++				std::fprintf(stderr, "[cycles] getOpcodeCycles(0x%X) with no cycle cache\n", static_cast<unsigned>(_pc));
++			}
++			return 1;
++		}
+ 		auto& cachedCycles = m_opcodeCycleCache[_pc];
+ 		if(!cachedCycles)
+ 			cachedCycles = static_cast<uint8_t>(std::min<uint32_t>(255, std::max<uint32_t>(1, calcOpcodeCycles(_pc))));
+@@ -1483,8 +2254,45 @@ namespace dsp56k
+ 	{
+ 		m_opcodeCache.clear();
+ 		m_opcodeCache.resize(mem.sizeP(), {&DSP::op_ResolveCache});
+-		if constexpr(!g_useJIT)
++
++		/*	PODSCHEME: the per-PC cycle cache belongs to the interpreted path, which in a JIT build
++			is an instance that was switched to the interpreter (cosim --rt runs the ROM phase
++			there). It used to be allocated unconditionally, which a JIT build then paid for on
++			every instance and which the JIT build's own unit test rejects (the JIT accounts its
++			cycles per compiled block). setInterpreterMode() re-sizes these caches when an
++			instance switches engines, so the vector is allocated exactly for the instances that
++			interpret.
++		*/
++		if(!g_useJIT || m_forceInterpreter)
+ 			m_opcodeCycleCache.assign(mem.sizeP(), 0);
++		else
++			m_opcodeCycleCache.clear();
++
++		/*	PODSCHEME (Option C5, step 2): the POD engine's interrupt handler code lives BELOW
++			Vba_End - the ESAI handlers at $8E/$95/$9A are inside the vector area. A JIT build
++			compiles a block below Vba_End as a static two-word fast interrupt vector, so the
++			engine's handler body never ran: measured in --rt, 4.7 s of digital silence with the
++			DSP resident at $9A, mask 3 and the SHI request pending forever, while the ARM ran
++			through the boot and settled. With dynamic fast interrupts the decision is made from
++			the processing mode at runtime, so the handler body runs from its first instruction.
++			Set whenever the priority model is in use; the config is read when a block is
++			compiled, and this runs before the blocks are built.
++		*/
++		if(g_interruptPriorities && g_useJIT && !m_forceInterpreter)
++		{
++			/*	Two JIT settings the model needs, part of this instance's configuration rather
++				than a change of the defaults, so anything that sets its own config (the core's
++				unit tests) keeps working:
++				- dynamicFastInterrupts: the POD's handler bodies are below Vba_End, which a static
++				  fast interrupt compiles as a two-word vector (see the option-C5 report);
++				- doLoopExitOnPendingInterrupt: a level-2 request must be able to get in while the
++				  SHI handler sits in a `do` over the words of a transaction.
++			*/
++			JitConfig config = m_jit.getConfig();
++			config.dynamicFastInterrupts = true;
++			config.doLoopExitOnPendingInterrupt = true;
++			m_jit.setConfig(config);
++		}
+ 	}
+ 
+ 	void DSP::clearOpcodeCache(const TWord _address)
+@@ -1678,10 +2486,70 @@ aar0=$000008 aar1=$000000 aar2=$000000 aar3=$000000
+ 		LOG(std::endl << dump);
+ 	}
+ 
++	/*	PODSCHEME (Option C19): "is there a request the dispatch would take right now?"
++		The C4 arbitration keeps a request it may not take yet in m_deferredInterrupts, so looking
++		at the producer ring alone answers no for a request that is pending and merely masked. This
++		walks the deferred array with the same two rules the dispatch applies: a masked request is
++		not takeable, and a level-triggered SHI receive request whose FIFO has already been drained
++		is dropped rather than taken (see execInterrupts).
++	*/
++	bool DSP::hasTakeableInterrupt() const
++	{
++		const auto count = m_deferredCount.load(std::memory_order_relaxed);
++		for(size_t i=0; i<count && i<MaxDeferredInterrupts; ++i)
++		{
++			const TWord vba = m_deferredInterrupts[i];
++
++			if(vba >= Vba_End)
++				return true;			// custom requests are dispatched without a mask
++
++			if(isInterruptMasked(vba))
++				continue;
++
++			if(vba == Vba_SHI_Receive_FIFO_Not_Empty)
++			{
++				if(auto* p = dynamic_cast<Peripherals56362*>(perif[0]))
++				{
++					if(!p->getSHI().hasRxData())
++						continue;		// would be dropped, not taken
++				}
++			}
++			return true;
++		}
++		return false;
++	}
++
+ 	void DSP::op_Wait(const TWord)
+ 	{
+-		while(m_pendingInterrupts.empty())
++		/*	PODSCHEME (Option C19) probe: what the queues hold when the wait is entered, and how
++			long the loop spins. POD_INT_TRACE only.
++		*/
++		const bool act = intTraceActive(*this);
++		const bool tvPend = intTraceVecPending(*this);
++		if(tvPend)
++			intTraceLog(*this, "wait-enter", static_cast<TWord>(g_intTrace.vec), 0, 0);
++
++		uint32_t iter = 0;
++
++		/*	PODSCHEME (Option C19): the fix. This loop used to wait for m_pendingInterrupts (the
++			producer ring) alone. With the C4 arbitration that is not where a request that the mask
++			forbids lives: drainPendingInterrupts has already moved it into m_deferredInterrupts, so
++			`wait` kept spinning for a request that was pending all along. On the POD the tuner
++			program sits in `wait` with its SHI receive request (level 0) deferred and the mask at 0,
++			and the request that ends the spin is the next ESAI slot (level 2), which outranks the
++			SHI in the arbitration - so the deferred request never got its turn and the next host
++			word never came.
++			The interpreter never showed this because it dispatches before every instruction, so it
++			took the request between the `rti` and the `wait`. Ending the wait for a request the mask
++			allows is what makes the JIT path behave the same; the legacy rule stays for the
++			interrupt handler that predates the arbitration (g_interruptPriorities == false).
++			POD_WAIT_LEGACY=1 restores the old rule, for the on/off comparison of C19 Step 1.
++		*/
++		static const bool waitLegacy = std::getenv("POD_WAIT_LEGACY") != nullptr;
++
++		while(m_pendingInterrupts.empty() && (waitLegacy || !g_interruptPriorities || !hasTakeableInterrupt()))
+ 		{
++			++iter;
+ 			auto delay = perif[0]->getTargetClock();
+ 
+ 			if (delay > m_instructions)
+@@ -1697,5 +2565,14 @@ aar0=$000008 aar1=$000000 aar2=$000000 aar3=$000000
+ 		}
+ 
+ 		m_interruptFunc = &dspExecInterrupts;
++
++		if(tvPend || (act && iter > 8))
++			intTraceLog(*this, "wait-exit", static_cast<TWord>(g_intTrace.vec), static_cast<int>(iter), tvPend ? 1 : 0);
+ 	}
+ }
++
++
++
++
++
++
+diff --git a/source/dsp56kEmu/dsp.h b/source/dsp56kEmu/dsp.h
+index 0e2665db..0e453f5f 100644
+--- a/source/dsp56kEmu/dsp.h
++++ b/source/dsp56kEmu/dsp.h
+@@ -1,6 +1,8 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <map>
++#include <vector>
+ 
+ #include "disasm.h"
+ #include "dspconfig.h"
+@@ -31,6 +33,70 @@ namespace dsp56k
+ 	class DebuggerInterface;
+ 	class DSP;
+ 	class IExternalBusDevice;
++
++	// ---- PODSCHENE HARNESS TRACE HOOK (patch: periph-trace.diff) ----------------
++	// Every DSP peripheral access through DSP::memReadPeriph / memWritePeriph is
++	// counted here when g_periphTraceEnabled is set. Additive, no behaviour change.
++	struct PeriphTraceStat
++	{
++		uint64_t	firstIctr	= 0;
++		uint64_t	lastIctr	= 0;
++		uint64_t	reads		= 0;
++		uint64_t	writes		= 0;
++		TWord		firstWrite	= 0;
++		TWord		lastWrite	= 0;
++		TWord		lastRead	= 0;
++	};
++
++	struct PeriphTraceEntry
++	{
++		uint64_t	ictr;
++		TWord		pc;
++		TWord		addr;
++		TWord		value;
++		uint8_t		area;
++		uint8_t		write;
++	};
++
++	extern bool								g_periphTraceEnabled;
++	extern std::map<TWord, PeriphTraceStat>	g_periphTraceStats;
++	extern PeriphTraceEntry					g_periphTraceRing[256];
++	extern uint32_t							g_periphTraceRingPos;
++
++	// Called at the start of every interpreted instruction, including instructions
++	// that run inside a DO loop or a long interrupt. The harness uses it to clock the
++	// SPI host side into the SHI while the DSP is busy (see patches/host-service.diff).
++	extern void (*g_hostService)();
++
++	// PODSCHEME: step the peripherals (DMA, ESAI slot clock, timers) while a long interrupt
++	// runs. Off = the behaviour of every round before Option C3 (Option C3, ESAI pacing).
++	extern bool g_paceLongInterrupts;
++
++	// PODSCHEME (Option C4, step 2): the interrupt priority model of the DSP56300 core.
++	// When enabled, an interrupt request is accepted only if its own priority level (from
++	// IPRP/IPRC, UM DSP56364 Fig. 4-2/4-3 p. 4-7, and Table 4-2 p. 4-6) is >= the SR mask
++	// I1:I0, the mask is raised to IPL+1 when a long interrupt is entered (FM 2.3.2.5 and
++	// 2.3.2.8) and `rti` restores the stacked SR, and among the pending requests the highest
++	// level is taken, ties by UM DSP56364 Table C-3 (p. C-7). When disabled, the old
++	// hard-coded rule applies: everything below Vba_IRQA is level 3 and everything else
++	// level 2, no mask is raised on entry and nothing preempts a long interrupt.
++	// Default OFF so that the rest of the library keeps its behaviour; the co-simulation
++	// switches it on (see POD_IPRI in cosim/main.cpp).
++	extern bool g_interruptPriorities;
++
++	// Full data-memory access trace (PODSCHEME stage-3 diagnosis).
++	struct MemTraceEntry
++	{
++		uint64_t	ictr;
++		TWord		pc;
++		TWord		addr;
++		TWord		value;
++		uint8_t		area;
++		uint8_t		write;
++	};
++	extern bool						g_memTraceEnabled;
++	extern std::vector<MemTraceEntry> g_memTrace;
++	// ---------------------------------------------------------------------------
+ 	
+ 	using TInstructionFunc = void (DSP::*)(TWord _op);
+ 	
+@@ -39,8 +105,85 @@ namespace dsp56k
+ 	// the interrupt function while an interrupt is queued
+ 	void dspExecInterrupts(DSP* _dsp) noexcept;
+ 
++	// the interrupt function while a long interrupt runs: the peripherals are not stepped
++	// from here, which execInterpreter has to compensate for (PODSCHEME, see below)
++	void dspExecNop(DSP* _dsp) noexcept;
++
++	// PODSCHEME (Option C5 step 3): closes one long-interrupt frame at an rti, in either engine
++	// (the interpreter calls it from op_Rti, the JIT from JitOps::op_Rti through callDSPFunc).
++	// Keeps the nesting depth and the worst SHI handler duration; see dsp.cpp.
++	void dspRtiStats(DSP* _dsp, const TWord _op) noexcept;
++
++	/*	PODSCHEME (Option C19): interrupt-delivery trace for ONE vector, off by default and with no
++		cost in a normal run (one bool test at each event site).
++		- POD_INT_TRACE=<vector in hex> enables it (e.g. 44, the SHI receive request);
++		- POD_INT_TRACE_TAG=<P:1 word in hex> restricts it to the program whose second program
++		  word has that value (the tuner blob), so the log starts at the tuner load;
++		- POD_INT_TRACE_MAX=<lines> bounds the output (default 6000).
++		Every line carries the DSP cycle, PC, SR, m_processingMode and the NAME of
++		m_interruptFunc, which is what the round's question is about.
++	*/
++	bool	intTraceActive(const DSP& _dsp);
++	void	intTraceLog(DSP& _dsp, const char* _what, const TWord _vba, int _a = 0, int _b = 0);
++	bool	intTraceIsVector(const TWord _vba);
++	bool	intTraceEnabled();
++	// true while the traced vector is queued (ring or deferred array) - the rti/wait probe
++	bool	intTraceVecPending(const DSP& _dsp);
++	// emitted into compiled code as the rti's runtime probe (JitOps::op_Rti), same shape as
++	// dspRtiStats so callDSPFunc can take it
++	void	dspRtiTrace(DSP* _dsp, const TWord _op) noexcept;
++
++	/*	PODSCHEME (Option C6): interrupts taken, per vector address. The co-simulation could
++		count ISR entries only by looking at the PC before every interpreted instruction; a
++		harness that runs the JIT has no such hook, while "one engine ISR per frame" and "zero
++		receive-overrun ISRs" are criteria of rounds C4 and C6 in both engines. The dispatch in
++		execInterrupt() is the same for both, so the count lives there. Written by the DSP
++		thread only, read by the harness after the fact.
++	*/
++	extern uint64_t g_interruptEntryCount[256];
++
++	/*	PODSCHEME (Option C20): how much wall time the JIT spends compiling blocks, and how many
++		it compiled. Block compilation happens lazily on the DSP thread at the first execution of
++		a block, which is exactly what a DSP program reload costs (a fresh program means a fresh
++		set of blocks). Read per reload window by the harness; one steady_clock read pair per
++		compiled block, nothing in the executed code.
++	*/
++	extern uint64_t g_jitCompileUs;
++	extern uint64_t g_jitCompileCount;
++
++	// PODSCHEME (Option C5 step 3): the stress statistics themselves
++	extern uint32_t	g_interruptNesting;
++	extern uint32_t	g_interruptNestingMax;
++	extern uint64_t	g_shiHandlerCyclesMax;
++	extern uint64_t	g_shiHandlerCount;
++
+ 	static constexpr bool g_useJIT = g_jitSupported;
+ 
++	// ---- PODSCHEME OPTION C23: THE SATURATION CENSUS (diagnostic) ------------------
++	// POD_LIMIT_CENSUS=<path> counts, per PC, the places where the core can clamp or rescale a
++	// transfer (defined in dsp.cpp; interpreter only - the JIT has inlined copies of these paths).
++	// Off by default; censusEnabled() is one cached bool load.
++	enum ECensusKind
++	{
++		kCensusMoveLimit = 0,	// limit_transfer() clamped (CCR_L set)
++		kCensusSmSat,			// limit_arithmeticSaturation() clamped (SM mode)
++		kCensusScale,			// getA/getB applied the S1:S0 scaling
++		kCensusRound,			// alu_rnd() executed (rnd/macr/mpyr)
++		kCensusExec,			// the instruction ran
++		kCensusKinds
++	};
++	bool	censusEnabled();
++	void	censusRecord(int _kind, TWord _pc, bool _s1, bool _s0, bool _sm, bool _sa, bool _rm);
++	// Option C23 Step 2: the limiter on/off hook (POD_LIMIT_OFF_PC), see limit_transfer()
++	bool	limitOffAt( TWord _pc );
++
++	// ---- PODSCHEME OPTION C24: THE POST-SHAPER GAIN PROBE (diagnostic) -------------
++	// POD_K2_DB=<dB> with POD_K2_AT=gate|shaper scales one gain cell of the engine program by
++	// 10^(dB/20) just before the instruction that consumes it (defined in dsp.cpp). Interpreter
++	// only (POD_INTERP_FROM): the JIT compiles the program and never calls execOp. Off by default.
++	bool	c24ProbeOn();
++	void	c24ProbeApply( TWord _pc, int64_t& _a, int64_t& _b );
++
+ 	class DSP final
+ 	{
+ 		friend class InterpreterUnitTests;
+@@ -103,6 +246,10 @@ namespace dsp56k
+ 		// set by terminate(), polled by the interpreter DO loop so that it can be left on shutdown
+ 		std::atomic<bool>				m_terminate{false};
+ 
++		// PODSCHEME: run this instance on the interpreter even when the JIT is compiled in.
++		// Set before the instance executes anything; the engines are not interchangeable mid-run.
++		bool							m_forceInterpreter = false;
++
+ 		TInterruptFunc					m_execPeripheralsFunc;
+ 
+ 		// these members are accessed via JIT asm code, keep them tightly together
+@@ -121,6 +268,18 @@ namespace dsp56k
+ 		RingBuffer<TWord, 1024, false>				m_pendingInterrupts;	// TODO: array is way too large
+ 		RingBuffer<TWord, 32, false>				m_pendingExternalInterrupts;
+ 
++		// PODSCHEME (Option C4): arbitration needs to look at every pending request and to
++		// remove the one it takes, which a FIFO cannot do. The DSP thread (the consumer)
++		// therefore moves everything from m_pendingInterrupts into this fixed array first and
++		// keeps it here while it is pending; m_pendingInterrupts stays the single producer
++		// side (any thread may call injectInterrupt). Only entries [0, count) are valid; the
++		// count is atomic because hasPendingInterrupt() is also asked from other threads.
++		static constexpr size_t					MaxDeferredInterrupts = 64;
++		std::array<TWord, MaxDeferredInterrupts>	m_deferredInterrupts{};
++		std::atomic<uint32_t>						m_deferredCount{0};
++		// the vector of the last interrupt taken (diagnostics only)
++		TWord										m_lastInterruptVector = 0xffffff;
++
+ 		std::vector<std::function<void()>>			m_customInterrupts;
+ 
+ 		Opcodes							m_opcodes;
+@@ -182,13 +341,79 @@ namespace dsp56k
+ 		void 	setPC							( const TWord _val )						{ setPC(TReg24(_val)); }
+ 		void 	setPC							( const TReg24& _val )						{ reg.pc = _val; }
+ 
++		/*	PODSCHEME (Option C9): the CPU part of a real DSP reset. The board drives the DSP's
++			RESET pin from the MCU (net RESET_DSP, MCU pin P2.16, active low with the 4.75k
++			pull-down R46); the firmware pulses it in dsp_boot (0x8000BAD0) before it loads a
++			DSP program, so a re-bootstrap is a real reset on the hardware. The core had no
++			reset, so a program stopped in the middle of a DO loop or a long interrupt kept its
++			loop and interrupt state; this restores what a reset defines: the PC in the boot
++			ROM, no loop or interrupt frame, no pending interrupt, SR mask 0. The peripherals'
++			own reset() is called by the harness, which also owns the ESAI clock.
++		*/
++		void	resetCpu						( const TWord _bootRomPc = 0xff0000 )
++		{
++			// no interrupt may be pending or in flight after the reset
++			while(!m_pendingExternalInterrupts.empty())
++				m_pendingExternalInterrupts.pop_front();
++			while(!m_pendingInterrupts.empty())
++				m_pendingInterrupts.pop_front();
++			m_deferredCount.store(0, std::memory_order_release);
++
++			reg.pc = TReg24(_bootRomPc);
++			// the hardware reset value of SR is $C00300 (DSP56364 UM Fig. C-1: I1:I0 = 11, CP = 11)
++			reg.sr = TReg24(0xC00300);
++			reg.omr = TReg24(0);
++			reg.la = TReg24(0);
++			reg.lc = TReg24(0);
++			reg.sc = TReg5(0);
++			reg.sp = TReg24(0);
++			/*	Option C16 (DSP56300 Family Manual Â§2.3.3 Reset Processing State): "The modifier
++				registers (M[0-7]) are set to $FFFFFF" (linear addressing). resetHW() does this;
++				this reset did not, so a re-bootstrap started the next program with the previous
++				program's modifier registers - a stale M3 = $BD (modulo 190, left by the tuner
++				program) made the engine program wrap a delay pointer every 190 words, which is
++				the C15 tuner-garbage mechanism (see REVIEW_OPTION_C15.md). set_m() is the path
++				that also updates mModulo/mMask, and the JIT specializes every block by the AGU
++				addressing mode, so the translated chain must be re-selected afterwards.
++			*/
++			for (int i = 0; i < 8; ++i)
++				set_m(i, 0xFFFFFF);
++			m_jit.checkModeChange();
++			m_processingMode = Default;
++			m_interruptFunc = m_execPeripheralsFunc;
++			m_lastInterruptVector = 0xffffff;
++			ccrCache.dirty = 0;
++		}
++
++		// PODSCHEME: choose the engine for this instance. true = interpreter, false = JIT if
++		// the core has one. The interpreter needs the same cycle accounting in both builds,
++		// which patches/core-patches.diff makes unconditional, so a JIT build's interpreter
++		// behaves exactly like an interpreter build.
++		// true while a long interrupt (a jsr inside the fast interrupt vector) runs
++		bool	isLongInterrupt					() const									{ return m_processingMode == LongInterrupt; }
++
++		// PODSCHEME diagnostic (Option C4, step 3): the vector of the last interrupt taken
++		TWord	getLastInterruptVector			() const									{ return m_lastInterruptVector; }
++
++		void	setInterpreterMode				( const bool _on )
++		{
++			if(m_forceInterpreter == _on)
++				return;
++			m_forceInterpreter = _on;
++			clearOpcodeCache();		// the per-PC cycle cache is for the interpreted path (see dsp.cpp)
++		}
++		bool	isInterpreterMode				() const									{ return m_forceInterpreter || !g_useJIT; }
++
+ 		TReg24	getPC							() const									{ return reg.pc; }
+ 		TWord	getCurrentInstructionPC			() const									{ return pcCurrentInstruction; }
+ 		TWord	getCurrentInstructionSR			() const									{ return m_srCurrentInstruction; }
+ 
+ 		ASMJIT_FORCE_INLINE void exec() noexcept
+ 		{
+-			if(g_useJIT)
++			// PODSCHEME: per-instance engine. A core built with the JIT can run one instance
++			// on the interpreter, so the lockstep co-simulation keeps its reference engine in
++			// the same binary that offers the JIT (see patches/core-patches.diff).
++			if(g_useJIT && !m_forceInterpreter)
+ 				execJit();
+ 			else
+ 				execInterpreter();
+@@ -207,8 +432,23 @@ namespace dsp56k
+ 
+ 		ASMJIT_FORCE_INLINE void execInterpreter() noexcept
+ 		{
++			// PODSCHEME: service an asynchronous host (the SPI master feeding the SHI)
++			// even while the DSP runs a DO loop or a long interrupt, where
++			// m_interruptFunc is a nop and the peripherals are not stepped.
++			if(g_hostService)
++				g_hostService();
++
+ 			m_interruptFunc(this);
+ 
++			// PODSCHEME: while a long interrupt runs, m_interruptFunc is dspExecNop and the
++			// peripherals are not stepped at all - including the ESAI slot clock and the DMA.
++			// A DSP whose interrupt handler is longer than one slot then runs its audio clock
++			// at the speed of its own handler (measured in the POD co-simulation: 2328 DSP
++			// cycles per audio frame instead of 2048). execPeriph is guarded by its target
++			// clock, so this costs one compare when nothing is due.
++			if(ASMJIT_UNLIKELY(m_interruptFunc == &dspExecNop) && g_paceLongInterrupts)
++				m_execPeripheralsFunc(this);
++
+ #if DSP56300_DEBUGGER
+ 			if(m_debugger)
+ 				m_debugger->onExec(getPC().var);
+@@ -253,6 +493,7 @@ namespace dsp56k
+ 		}
+ 
+ 		void	execInterrupts					();
++		void	execInterruptsLegacy			();
+ 		void	execInterrupt					(uint32_t vba);
+ 		void	execDefaultPreventInterrupt		();
+ 
+@@ -292,6 +533,17 @@ namespace dsp56k
+ 		bool			injectInterruptImmediate		(uint32_t _interruptVectorAddress);
+ 		bool			isInterruptMasked				(const TWord _vba) const;
+ 
++		// PODSCHEME (Option C4, step 2): priority model, see g_interruptPriorities
++		int				interruptPriority				(const TWord _vba) const;	// -1 = disabled, 0..2 maskable, 3 non-maskable
++		int				interruptPriorityOrder			(const TWord _vba) const;	// UM Table C-3, lower = taken first
++		int				interruptMask					() const					{ return static_cast<int>((reg.sr.var >> 8) & 3); }
++		void			setInterruptMask				(const int _ipl)			{ reg.sr.var = static_cast<TWord>((reg.sr.var & ~0x300u) | ((static_cast<TWord>(_ipl) & 3) << 8)); }
++		void			drainPendingInterrupts			();
++		void			dropDeferredInterrupt			(const size_t _index);
++		// PODSCHEME (Option C19): a pending request the dispatch would take right now (unmasked, and
++		// not a stale level-triggered SHI request). op_Wait ends on it, see dsp.cpp.
++		bool			hasTakeableInterrupt			() const;
++
+ 		void			injectExternalInterrupt			(const TWord _vba);
+ 		void			processExternalInterrupts		();
+ 
+@@ -309,6 +561,9 @@ namespace dsp56k
+ 			if(!m_pendingInterrupts.empty())
+ 				return true;
+ 
++			if(m_deferredCount.load(std::memory_order_relaxed))
++				return true;
++
+ 			return m_processingMode != Default;
+ 		}
+ 
+@@ -324,9 +579,31 @@ namespace dsp56k
+ 			return !m_pendingExternalInterrupts.empty();
+ 		}
+ 
++		// Whether a request is queued for the interrupt handler: the ring plus the deferred
++		// array, and *not* the external ring (those move over only when the peripherals run,
++		// see processExternalInterrupts). execDefaultPreventInterrupt and the custom interrupt
++		// path must ask this, not hasPendingInterrupts(): with a full external ring the latter
++		// is always true and the handler would run on an empty queue.
++		bool			hasQueuedInterrupts				() const
++		{
++			if(!m_pendingInterrupts.empty())
++				return true;
++			return m_deferredCount.load(std::memory_order_relaxed) != 0;
++		}
++
++		// PODSCHEME (Option C19): the probe's view of the two queues
++		size_t			pendingInterruptCount			() const	{ return m_pendingInterrupts.size(); }
++		uint32_t		deferredInterruptCount			() const	{ return m_deferredCount.load(std::memory_order_relaxed); }
++
+ 		// Edge triggered sources use it to latch one request until the core takes it
+ 		bool			hasPendingInterrupt				(const TWord _vba) const
+ 		{
++			const auto count = m_deferredCount.load(std::memory_order_relaxed);
++			for(size_t i=0; i<count && i<MaxDeferredInterrupts; ++i)
++			{
++				if(m_deferredInterrupts[i] == _vba)
++					return true;
++			}
+ 			return m_pendingInterrupts.anyOf([&](const TWord _v) { return _v == _vba; });
+ 		}
+ 
+@@ -334,6 +611,13 @@ namespace dsp56k
+ 		// other threads, by a host that waits for its host commands, see hasPendingInterrupts for the order to ask in
+ 		bool			hasPendingInterrupt				(const TWord _first, const TWord _last) const
+ 		{
++			const auto count = m_deferredCount.load(std::memory_order_relaxed);
++			for(size_t i=0; i<count && i<MaxDeferredInterrupts; ++i)
++			{
++				const auto v = m_deferredInterrupts[i];
++				if(v >= _first && v <= _last)
++					return true;
++			}
+ 			return m_pendingInterrupts.anyOf([&](const TWord _v) { return _v >= _first && _v <= _last; });
+ 		}
+ 
+@@ -748,9 +1032,16 @@ namespace dsp56k
+ 				// out of the host word and the limit took the wrong sign, so it saturates with its own sign instead
+ 				const auto up = static_cast<int64_t>(static_cast<uint64_t>(_scale.var) << 1);
+ 				_scale.var = (up ^ _scale.var) < 0 ? (_scale.var >> 63) ^ 0x7fffffffffffffffll : up;
++				// Option C23: the scaling census (the value was rescaled, not clamped)
++				if( censusEnabled() )
++					censusRecord( kCensusScale, pcCurrentInstruction, true, false, false, false, false );
+ 			}
+ 			else if( sr_test_noCache(SR_S0) )
++			{
+ 				_scale.var >>= 1;
++				if( censusEnabled() )
++					censusRecord( kCensusScale, pcCurrentInstruction, false, true, false, false, false );
++			}
+ 		}
+ 
+ 		void limit_transfer( int& _dst, const TReg56& _src )
+@@ -790,7 +1081,20 @@ namespace dsp56k
+ 			}
+ 			else
+ 			{
++				// Option C23: the on/off test hook - POD_LIMIT_OFF_PC=<hex,hex,...> skips the
++				// clamp at those PCs and transfers bits 47..24 instead (a diagnostic: it shows
++				// what the stage would do without the limiter; it is NOT a claim about the chip).
++				if( limitOffAt( pcCurrentInstruction ) )
++				{
++					_dst = static_cast<int>( _src.var >> ( 24 + g_aluShift ) ) & 0xffffff;
++					return;
++				}
+ 				sr_set( CCR_L );
++				// Option C23: the data-move limiter clamped here
++				if( censusEnabled() )
++					censusRecord( kCensusMoveLimit, pcCurrentInstruction, sr_test_noCache(SR_S1),
++					              sr_test_noCache(SR_S0), sr_test_noCache(SR_SM), sr_test_noCache(SR_SA),
++					              sr_test_noCache(SR_RM) );
+ 				_dst = test < 0 ? 0x800000 : 0x7FFFFF;
+ 			}
+ 			assert( (_dst & 0xff000000) == 0 );
+@@ -819,10 +1123,19 @@ namespace dsp56k
+ 			case 7:	/* do nothing */								break;
+ 			case 1:
+ 			case 2:
+-			case 3:	_dst.var = 0x007fffffffffffll << g_aluShift;	sr_set(CCR_V);	break;
++			case 3:	_dst.var = 0x007fffffffffffll << g_aluShift;	sr_set(CCR_V);
++				// Option C23: the SM arithmetic-saturation census
++				if( censusEnabled() )
++					censusRecord( kCensusSmSat, pcCurrentInstruction, false, false, true,
++					              sr_test_noCache(SR_SA), sr_test_noCache(SR_RM) );
++				break;
+ 			case 4:
+ 			case 5:
+-			case 6: _dst.var = static_cast<TReg56::MyType>(0xff800000000000ull << g_aluShift);	sr_set(CCR_V);	break;
++			case 6: _dst.var = static_cast<TReg56::MyType>(0xff800000000000ull << g_aluShift);	sr_set(CCR_V);
++				if( censusEnabled() )
++					censusRecord( kCensusSmSat, pcCurrentInstruction, false, false, true,
++					              sr_test_noCache(SR_SA), sr_test_noCache(SR_RM) );
++				break;
+ 			default: assert( 0 && "impossible" );
+ 			}
+ 		}
+@@ -1530,3 +1843,4 @@ namespace dsp56k
+ 		void coreDump();
+ 	};
+ }
++
+diff --git a/source/dsp56kEmu/dsp_ops.inl b/source/dsp56kEmu/dsp_ops.inl
+index dfc75865..86b5b2a7 100644
+--- a/source/dsp56kEmu/dsp_ops.inl
++++ b/source/dsp56kEmu/dsp_ops.inl
+@@ -536,9 +536,13 @@ namespace dsp56k
+ 	}
+ 	inline void DSP::op_Rti(const TWord op)
+ 	{
++		dspRtiStats(this, op);		// PODSCHEME (Option C5 step 3): one long-interrupt frame ends
+ 		popPCSR();
+ 		m_processingMode = DefaultPreventInterrupt;
+ 		m_interruptFunc = &dspExecDefaultPreventInterrupt;
++		// PODSCHEME (Option C19): probe - what the restored mask is and what the queue holds
++		if(intTraceVecPending(*this))
++			intTraceLog(*this, "rti", Vba_SHI_Receive_FIFO_Not_Empty, interruptMask(), 0);
+ 	}
+ 	inline void DSP::op_Rts(const TWord op)
+ 	{
+diff --git a/source/dsp56kEmu/dsp_ops_alu.inl b/source/dsp56kEmu/dsp_ops_alu.inl
+index 1949da35..1538c538 100644
+--- a/source/dsp56kEmu/dsp_ops_alu.inl
++++ b/source/dsp56kEmu/dsp_ops_alu.inl
+@@ -1,4 +1,4 @@
+-#pragma once
++﻿#pragma once
+ 
+ #include "dsp.h"
+ #include "registers.h"
+@@ -381,7 +381,7 @@ namespace dsp56k
+ 		d |= shifted;
+ 
+ 		sr_toggle(CCRB_N, bitvalue<uint64_t, 47 + g_aluShift>(shifted));	// Set if bit 47 of the result is set
+-		sr_toggle(CCR_Z, shifted == 0);						// Set if bits 47�24 of the result are 0
++		sr_toggle(CCR_Z, shifted == 0);						// Set if bits 47ï¿½24 of the result are 0
+ 		sr_clear(CCR_V);									// This bit is always cleared
+ 		sr_toggle(CCRB_C, c);								// Set if bit 47 of the destination operand is set, and cleared otherwise
+ 	}
+@@ -574,6 +574,12 @@ namespace dsp56k
+ 	{
+ 		TReg56& _alu = ab ? reg.b : reg.a;
+ 
++		// Option C23: the rounding census (rnd/macr/mpyr, with the RM mode)
++		if(censusEnabled())
++			censusRecord(kCensusRound, pcCurrentInstruction, sr_test_noCache(SR_S1),
++			             sr_test_noCache(SR_S0), sr_test_noCache(SR_SM), sr_test_noCache(SR_SA),
++			             sr_test_noCache(SR_RM));
++
+ 		int64_t rounder = 0x800000ll << g_aluShift;	// the rounding position moves up with the ALU
+ 
+ 		if		(sr_test_noCache(SR_S1)) rounder>>=1;
+@@ -1494,3 +1500,4 @@ namespace dsp56k
+ 		errNotImplemented("VSL");		
+ 	}
+ }
++
+diff --git a/source/dsp56kEmu/esai.cpp b/source/dsp56kEmu/esai.cpp
+index 2c15c445..83b20b38 100644
+--- a/source/dsp56kEmu/esai.cpp
++++ b/source/dsp56kEmu/esai.cpp
+@@ -6,6 +6,10 @@
+ 
+ namespace dsp56k
+ {
++	// PODSCHEME diagnostic (Option C4, step 3): report the first N receive-slot overruns
++	// with the DSP state at the moment they happen. Additive; set before the DSP runs.
++	int g_esaiRoeTraceRemaining = 0;
++
+ 	Esai::Esai(IPeripherals& _periph, const EMemArea _area, Dma* _dma/* = nullptr*/) : m_periph(_periph), m_area(_area), m_vba((_area == MemArea_Y) ? (Vba_ESAI_1_Receive_Data - Vba_ESAI_Receive_Data) : 0), m_dma(_dma)
+ 	{
+ 		m_tx.fill(0);
+@@ -405,8 +409,34 @@ namespace dsp56k
+ 			return;
+ 
+ 		if(m_readRX)
++		{
+ 			m_sr.set(M_ROE);
+ 
++			// PODSCHEME diagnostic (Option C4, step 3): an overrun means the previous slot's
++			// word was never read, i.e. the DSP did not get to its receive handler in time.
++			// Report the state it was in: the instruction it is at, the SR (SR mask I1:I0 and
++			// the loop flags), the processing mode and the vector of the last interrupt taken.
++			if(g_esaiRoeTraceRemaining > 0)
++			{
++				--g_esaiRoeTraceRemaining;
++
++				const auto& dsp = m_periph.getDSP();
++				const auto sr = dsp.getSR().var;
++
++				std::fprintf(stderr, "[roe] frame=%llu slot=%d ictr=%llu pc=0x%06X "
++					"curOp=0x%06X sr=0x%06X (mask=%d lf=%d) mode=%d lastIsr=0x%02X pending=%d\n",
++					static_cast<unsigned long long>(m_rxFrameCounter), m_rxSlotCounter,
++					static_cast<unsigned long long>(dsp.getInstructionCounter()),
++					static_cast<unsigned>(dsp.getPC().toWord()),
++					static_cast<unsigned>(dsp.getCurrentInstructionPC()),
++					static_cast<unsigned>(sr), static_cast<int>((sr >> 8) & 3),
++					static_cast<int>((sr >> 15) & 1),
++					static_cast<int>(dsp.getProcessingMode()),
++					static_cast<unsigned>(dsp.getLastInterruptVector() & 0xff),
++					static_cast<int>(dsp.hasPendingInterrupts()));
++			}
++		}
++
+ 		if (m_rxSlotCounter == 0)
+ 			readRXimpl(m_rxFrame);
+ 
+diff --git a/source/dsp56kEmu/esai.h b/source/dsp56kEmu/esai.h
+index 3cea11c4..ce64273d 100644
+--- a/source/dsp56kEmu/esai.h
++++ b/source/dsp56kEmu/esai.h
+@@ -8,6 +8,9 @@
+ 
+ namespace dsp56k
+ {
++	// PODSCHEME diagnostic (Option C4, step 3): report the first N receive-slot overruns
++	// with the DSP state at the moment they happen.
++	extern int g_esaiRoeTraceRemaining;
+ 	class EsxiClock;
+ 	class Dma;
+ 	class Disassembler;
+diff --git a/source/dsp56kEmu/esaiclock.cpp b/source/dsp56kEmu/esaiclock.cpp
+index ff7021b1..10c0f42b 100644
+--- a/source/dsp56kEmu/esaiclock.cpp
++++ b/source/dsp56kEmu/esaiclock.cpp
+@@ -1,5 +1,7 @@
+-#include "esaiclock.h"
++﻿#include "esaiclock.h"
+ 
++#include <algorithm>
++#include <cstdio>
+ #include <ios>
+ #include <limits>
+ 
+@@ -10,6 +12,23 @@
+ 
+ namespace dsp56k
+ {
++	// PODSCHEME diagnostic (Option C4, step 3)
++	int g_esaiClockTraceRemaining = 0;
++	bool g_holdEsaiInLongInterrupt = false;
++
++	bool g_esaiClockStats = false;
++	uint64_t g_esaiServeCount = 0;
++	uint64_t g_esaiStallEvents = 0;
++	uint64_t g_esaiStallCycles = 0;
++	uint64_t g_esaiStallMaxCycles = 0;
++	uint64_t g_esaiServedLateEvents = 0;
++	uint64_t g_esaiServedLateMaxCycles = 0;
++	// when the stall that is running now started (-1: none)
++	static uint64_t g_esaiStallStart = 0;
++
++	// PODSCHEME (Option C4, step 3): cap on the instruction delay between two clock decisions
++	uint32_t g_esaiClockMaxStep = 0;
++
+ 	EsxiClock::EsxiClock(IPeripherals& _peripherals)
+ 		: m_periph(_peripherals)
+ 	{
+@@ -20,6 +39,26 @@ namespace dsp56k
+ 		if(!m_enabled)
+ 			return std::numeric_limits<uint32_t>::max();
+ 
++		// PODSCHEME experiment: hold the slots back while the DSP runs a long interrupt
++		if(g_holdEsaiInLongInterrupt && m_periph.getDSP().isLongInterrupt())
++			return g_esaiClockMaxStep ? std::min(instructionsForCycles(m_cyclesPerSample >> 2), g_esaiClockMaxStep)
++			                             : instructionsForCycles(m_cyclesPerSample >> 2);
++
++		// PODSCHEME diagnostic: report the counter, the schedule, the lateness and the
++		// delay this call is about to return (see cosim --framelog / ESAI pacing work)
++		auto trace = [this](const char* _what, uint64_t _diff, uint32_t _delayInstr)
++		{
++			if(g_esaiClockTraceRemaining <= 0)
++				return;
++			--g_esaiClockTraceRemaining;
++			std::fprintf(stderr, "[clk] %s counter=%llu last=%llu diff=%llu cps=%u "
++				"delayInstr=%u ipc=%u\n", _what,
++				static_cast<unsigned long long>(*m_dspInstructionCounter),
++				static_cast<unsigned long long>(m_lastClock),
++				static_cast<unsigned long long>(_diff), m_cyclesPerSample, _delayInstr,
++				m_instructionsPerCycle);
++		};
++
+ 		// DSP::resetHW starts the counter over. The time since the last slot would come out negative, a huge unsigned
+ 		// number, and serving every slot that is "due" by then would never end. The clock starts over with the counter
+ 		if(*m_dspInstructionCounter < m_lastClock)
+@@ -27,8 +66,20 @@ namespace dsp56k
+ 
+ 		auto diff = *m_dspInstructionCounter - m_lastClock;
+ 
++		// PODSCHEME (Option C4, step 3): see g_esaiClockMaxStep in esaiclock.h
++		auto capDelay = [](const uint32_t _delay)
++		{
++			if(!g_esaiClockMaxStep)
++				return _delay;
++			return std::min(_delay, g_esaiClockMaxStep);
++		};
++
+ 		if(diff < m_cyclesPerSample)
+-			return instructionsForCycles(static_cast<uint32_t>(m_cyclesPerSample - diff));
++		{
++			const auto d = instructionsForCycles(static_cast<uint32_t>(m_cyclesPerSample - diff));
++			trace("early", diff, d);
++			return capDelay(d);
++		}
+ 
+ 		/*	A clock that is behind serves its slots back to back (see the end of this function), where the chip has a slot
+ 			period between two of them. The DSP takes the request of one slot before the next one starts unless it masks
+@@ -59,12 +110,37 @@ namespace dsp56k
+ 				pending[i] = m_esais[i].esai->hasPendingInterrupts();
+ 
+ 				if(pending[i] && *m_dspInstructionCounter - m_esais[i].requestTime < m_cyclesPerSample)
++				{
++					// PODSCHEME diagnostic: remember when this wait started
++					if(g_esaiClockStats && !g_esaiStallStart)
++					{
++						g_esaiStallStart = *m_dspInstructionCounter;
++						++g_esaiStallEvents;
++					}
++
++					trace("stall", *m_dspInstructionCounter - m_lastClock, 0);
+ 					return 0;
++				}
+ 			}
+ 		}
+ 
+ 		m_lastClock += m_cyclesPerSample;
+ 
++		// PODSCHEME diagnostic: a stall ends here, with the slot it held back
++		if(g_esaiClockStats)
++		{
++			++g_esaiServeCount;
++
++			if(g_esaiStallStart)
++			{
++				const auto waited = *m_dspInstructionCounter - g_esaiStallStart;
++				g_esaiStallCycles += waited;
++				if(waited > g_esaiStallMaxCycles)
++					g_esaiStallMaxCycles = waited;
++				g_esaiStallStart = 0;
++			}
++		}
++
+ 		auto advanceClock = [](Clock& _c)
+ 		{
+ 			if (++_c.counter > static_cast<int32_t>(_c.divider))
+@@ -106,11 +182,23 @@ namespace dsp56k
+ 		// Behind by a whole slot or more: ask to be called again right away. One slot is still served per call,
+ 		// so the DSP keeps its chance to run - and to refill a transmit register - between two of them.
+ 		if(diff >= (m_cyclesPerSample<<1))
++		{
++			// PODSCHEME diagnostic: served while a whole slot or more behind
++			if(g_esaiClockStats)
++			{
++				++g_esaiServedLateEvents;
++				if(diff > g_esaiServedLateMaxCycles)
++					g_esaiServedLateMaxCycles = diff;
++			}
++
++			trace("served-late", diff, 0);
+ 			return 0;
++		}
+ 
+ 		const auto delay = static_cast<uint32_t>((m_cyclesPerSample << 1) - diff);
+-
+-		return instructionsForCycles(delay);
++		const auto delayInstr = instructionsForCycles(delay);
++		trace("served", diff, delayInstr);
++		return capDelay(delayInstr);
+ 	}
+ 
+ 	/*	The DSP paces its peripherals by the instruction counter, so a clock that counts cycles has to convert its
+diff --git a/source/dsp56kEmu/esaiclock.h b/source/dsp56kEmu/esaiclock.h
+index de9e6296..877beaa8 100644
+--- a/source/dsp56kEmu/esaiclock.h
++++ b/source/dsp56kEmu/esaiclock.h
+@@ -7,6 +7,36 @@
+ 
+ namespace dsp56k
+ {
++	// PODSCHEME diagnostic (Option C3, ESAI pacing): the first N clock decisions are
++	// printed to stderr. Additive, no behaviour change; set before the DSP runs.
++	extern int g_esaiClockTraceRemaining;
++
++	// PODSCHEME experiment (Option C3): do not serve slots while a long interrupt runs, the
++	// way every round before C3 behaved; the DMA and timers still get stepped.
++	extern bool g_holdEsaiInLongInterrupt;
++
++	// PODSCHEME (Option C4, step 3): upper bound on the instruction delay the clock asks for
++	// between two of its decisions. The periphics are stepped on an *instruction* deadline
++	// that is converted from a *cycle* delay with a measured cycles-per-instruction ratio
++	// (instructionsForCycles), so the serving instant of a slot can slip by the ratio error
++	// times the delay. Capping the delay bounds that horizon and re-measures sooner; 0 = no
++	// cap (the library's behaviour). The co-simulation turns it on.
++	extern uint32_t g_esaiClockMaxStep;
++
++	// PODSCHEME diagnostic (Option C4, step 3): counters of the clock's own corrections, so a
++	// frame period that is not exactly cyclesPerSample * slots can be attributed instead of
++	// guessed at. g_esaiStallEvents counts the slots that waited because a request raised by
++	// the previous slot was still pending (see the comment in exec()), *Cycles is how long
++	// they waited in DSP cycles, g_esaiServedLateEvents counts slots served while a whole
++	// slot or more behind. Active only while g_esaiClockStats is true.
++	extern bool g_esaiClockStats;
++	extern uint64_t g_esaiServeCount;
++	extern uint64_t g_esaiStallEvents;
++	extern uint64_t g_esaiStallCycles;
++	extern uint64_t g_esaiStallMaxCycles;
++	extern uint64_t g_esaiServedLateEvents;
++	extern uint64_t g_esaiServedLateMaxCycles;
++
+ 	class Peripherals56303;
+ 	class Peripherals56362;
+ 	class Esxi;
+@@ -81,6 +111,14 @@ namespace dsp56k
+ 		using TickCallback = std::function<void()>;
+ 		void setTickCallback(TickCallback _callback) { m_tickCallback = std::move(_callback); }
+ 
++		/*	PODSCHEME (Option C18, Step 1): the instruction counter at the last served slot, i.e. the
++			slot boundary the clock last passed. A host that has to hold the DSP back at a boundary
++			(as the engine's pacing gate does between frames) needs the raw phase: instructions since
++			that boundary, not only the clamped "remaining" of getRemainingInstructionsForFrameSync().
++			Read-only; called from the DSP thread.
++		*/
++		uint64_t getLastSlotClock() const { return m_lastClock; }
++
+ 	protected:
+ 		auto getDspInstructionCounter() const { return *m_dspInstructionCounter; }
+ 		auto getLastClock() const { return m_lastClock; }
+diff --git a/source/dsp56kEmu/jitblock.cpp b/source/dsp56kEmu/jitblock.cpp
+index 275e36e8..a7214d4b 100644
+--- a/source/dsp56kEmu/jitblock.cpp
++++ b/source/dsp56kEmu/jitblock.cpp
+@@ -729,7 +729,13 @@ namespace dsp56k
+ 				m_asm.jz(skip);
+ 			}
+ 
+-			// while an interrupt is queued, leave at this iteration boundary and let the dispatcher take it
++			/*	PODSCHEME (Option C5, step 1): the priority model turns this on for its instances
++				(see clearOpcodeCache), because a level-2 request can wait behind the POD's SHI
++				handler, which sits in a `do` over the words of a transaction, and a compiled DO
++				loop would otherwise run to its end as one chain before the request is taken.
++				Measured: it costs one dispatcher round trip per loop iteration while a long
++				interrupt runs.
++			*/
+ 			if(m_config.doLoopExitOnPendingInterrupt)
+ 			{
+ 				const auto* execInterrupts = asmjit::func_as_ptr(&dspExecInterrupts);
+diff --git a/source/dsp56kEmu/jitblockchain.cpp b/source/dsp56kEmu/jitblockchain.cpp
+index fe8e2a08..923aed55 100644
+--- a/source/dsp56kEmu/jitblockchain.cpp
++++ b/source/dsp56kEmu/jitblockchain.cpp
+@@ -11,6 +11,8 @@
+ #include "asmjit/core/jitruntime.h"
+ #include "jitblockemitter.h"
+ 
++#include <chrono>
++
+ namespace dsp56k
+ {
+ 	void funcRun(JitDspPtr* _jit, TWord _pc) noexcept;
+@@ -412,8 +414,40 @@ namespace dsp56k
+ 		return e.block;
+ 	}
+ 
++	/*	PODSCHEME (Option C20): time one block's compilation - including the children it compiles
++		recursively, which is why only the outermost call owns the timer. This is the whole cost a
++		DSP program reload pays on the DSP thread before the new program can run at full speed.
++	*/
++	namespace
++	{
++		int g_jitCompileDepth = 0;
++
++		struct JitCompileTimer
++		{
++			const bool own;
++			const std::chrono::steady_clock::time_point t0;
++			JitCompileTimer()
++				: own(g_jitCompileDepth++ == 0), t0(std::chrono::steady_clock::now())
++			{
++			}
++			~JitCompileTimer()
++			{
++				--g_jitCompileDepth;
++				if (own)
++				{
++					g_jitCompileUs += static_cast<uint64_t>(
++						std::chrono::duration_cast<std::chrono::microseconds>(
++							std::chrono::steady_clock::now() - t0).count());
++					++g_jitCompileCount;
++				}
++			}
++		};
++	}
++
+ 	JitBlockRuntimeData* JitBlockChain::emit(TWord _pc)
+ 	{
++		JitCompileTimer jitCompileTimer;
++
+ 		/*	Without dynamicFastInterrupts, every block below Vba_End is compiled as a fast interrupt: two words at most and
+ 			no PC update, the interrupted program's PC is restored by the caller. Blocks are compiled on first execution and
+ 			an interrupt sets the processing mode before its vector runs, so a vector block compiled in any other mode is
+diff --git a/source/dsp56kEmu/jitops.cpp b/source/dsp56kEmu/jitops.cpp
+index 612f97df..a98cac9e 100644
+--- a/source/dsp56kEmu/jitops.cpp
++++ b/source/dsp56kEmu/jitops.cpp
+@@ -1000,9 +1000,21 @@ namespace dsp56k
+ 
+ 	void JitOps::op_Rti(TWord op)
+ 	{
++		// PODSCHEME (Option C5, step 3): the same long-interrupt frame bookkeeping as the
++		// interpreter's op_Rti, from C++ once per rti because these are diagnostics
++		if(g_interruptPriorities)
++			callDSPFunc(&dspRtiStats, op);
++
+ 		popPCSR();
+ 
+ 		setDspProcessingMode(DSP::DefaultPreventInterrupt);
++
++		/*	PODSCHEME (Option C19): probe. The compiled rti has just restored the preempted SR and
++			installed dspExecDefaultPreventInterrupt; the emitted call reports the queue as C++ sees
++			it at that point, at block granularity. Only compiled in when the trace is on.
++		*/
++		if(intTraceEnabled())
++			callDSPFunc(&dspRtiTrace, op);
+ 	}
+ 
+ 	void JitOps::op_Rts(TWord op)
+diff --git a/source/dsp56kEmu/jitops_helper.cpp b/source/dsp56kEmu/jitops_helper.cpp
+index 533c0868..64780d15 100644
+--- a/source/dsp56kEmu/jitops_helper.cpp
++++ b/source/dsp56kEmu/jitops_helper.cpp
+@@ -6,7 +6,7 @@
+ namespace dsp56k
+ {
+ 	void dspExecDefaultPreventInterrupt(DSP*);
+-	void dspExecNop(DSP*);
++	void dspExecNop(DSP*) noexcept;
+ 
+ 	void JitOps::aluSignextendTo64(const JitReg64& _dst, const JitReg64& _src) const
+ 	{
+diff --git a/source/dsp56kEmu/jitunittests.cpp b/source/dsp56kEmu/jitunittests.cpp
+index 70b08e15..dafc2724 100644
+--- a/source/dsp56kEmu/jitunittests.cpp
++++ b/source/dsp56kEmu/jitunittests.cpp
+@@ -1421,62 +1421,93 @@ namespace dsp56k
+ 		queue right before the block started waited for the end of the loop, the chip takes it in the first iteration.
+ 		With doLoopExitOnPendingInterrupt the block is left at the end of an iteration while an interrupt is queued.
+ 		The interrupt here reaches the queue the way an external one does, when the peripherals run before the block
++
++		Each variant gets its own DSP, peripherals and interpreter/JIT state (PODSCHEME, Option C6 step 0). The switch
++		is picked up when a block is compiled, and the blocks of an instance live on in its block chains, per DSP mode;
++		an instance that runs both variants can therefore run the second one with the configuration the first one was
++		compiled with (and with the interrupt priority model in use, the model sets the instance's configuration when
++		its caches are cleared). That is a property of the chains, not of the switch, so the test does not share them.
+ 	*/
+ 	void JitUnittests::doLoopExitOnPendingInterrupt()
+ 	{
+ 		constexpr TWord g_iterations = 16;
+ 
+-		const auto oldConfig = dsp.getJit().getConfig();
+-
+-		// the PC and LC that the interrupt is taken with
+-		auto taken = std::make_shared<std::pair<TWord, TWord>>();
+-		const auto vba = dsp.registerInterruptFunc([this, taken]
++		/*	One DSP with its peripherals, its JIT block chains and its interpreter caches. A variant gets its own:
++			Configuration is read when a block is compiled and a block keeps the configuration it was compiled with,
++			so variants must not share an instance.
++		*/
++		struct Env
+ 		{
+-			*taken = {dsp.getPC().toWord(), dsp.regs().lc.var};
+-		});
++			DefaultMemoryValidator validator;
++			Peripherals56362 periphX;
++			Peripherals56367 periphY;
++			Memory mem{validator, 0x080000, 0x800000, 0x200000};
++			DSP dsp{mem, &periphX, &periphY};
++		};
+ 
+-		// each run has its own code, so its blocks are compiled with its config
+-		auto run = [&](const TWord _pc, const bool _exitOnInterrupt)
++		auto run = [this](const TWord _pc, const bool _exitOnInterrupt)
+ 		{
+-			auto config = oldConfig;
++			Env env;
++			DSP& d = env.dsp;
++
++			// the PC and LC that the interrupt is taken with
++			auto taken = std::make_shared<std::pair<TWord, TWord>>();
++			const auto vba = d.registerInterruptFunc([&d, taken]
++			{
++				*taken = {d.getPC().toWord(), d.regs().lc.var};
++			});
++
++			// the instance's configuration, with the switch under test set the way this variant wants it
++			auto config = d.getJit().getConfig();
+ 			config.doLoopExitOnPendingInterrupt = _exitOnInterrupt;
+-			dsp.getJit().setConfig(config);
++			d.getJit().setConfig(config);
+ 
+-			dsp.resetHW();
+-			dsp.regs().r[0] = TReg24(0);
+-			dsp.regs().m[0] = TReg24(0xffffff);
++			d.resetHW();
++			d.regs().r[0] = TReg24(0);
++			d.regs().m[0] = TReg24(0xffffff);
+ 
+ 			const TWord loopBegin = _pc + 2;
+ 			const TWord loopEnd = _pc + 4;					// the first address after the loop
+ 
+-			emitToMemory(0x061080, loopEnd - 1, _pc);		// do #16,>loopEnd: LA is the last instruction
+-			emitToMemory("nop", _pc + 2);
+-			emitToMemory("move (r0)+", _pc + 3);
+-			emitToMemory(0x0af080, loopEnd, loopEnd);		// jmp >loopEnd, parks the DSP after the loop
++			auto emitTo = [this, &d](const char* _text, const TWord _toPc)
++			{
++				const auto result = assembler.assemble(_text);
++				if(!result.success())
++					throw std::string("Assembly failed for: ") + _text;
++				d.memWriteP(_toPc, result.word[0]);
++				if(result.wordCount > 1)
++					d.memWriteP(_toPc + 1, result.word[1]);
++			};
+ 
+-			dsp.setPC(_pc);
+-			execStep();
+-			verify(dsp.getPC().toWord() == loopBegin);
++			d.memWriteP(_pc, 0x061080);						// do #16,>loopEnd: LA is the last instruction
++			d.memWriteP(_pc + 1, loopEnd - 1);
++			emitTo("nop", _pc + 2);
++			emitTo("move (r0)+", _pc + 3);
++			d.memWriteP(loopEnd, 0x0af080);					// jmp >loopEnd, parks the DSP after the loop
++			d.memWriteP(loopEnd + 1, loopEnd);
+ 
+-			dsp.injectExternalInterrupt(vba);
+-			peripheralsX.resetDelayCycles(dsp.getInstructionCounter(), 0);
++			d.setPC(_pc);
++			d.execJit();
++			verify(d.getPC().toWord() == loopBegin);
++
++			d.injectExternalInterrupt(vba);
++			env.periphX.resetDelayCycles(d.getInstructionCounter(), 0);
+ 
+ 			*taken = {0, 0};
+-			for(uint32_t i = 0; i < 64 && (dsp.getPC().toWord() != loopEnd || dsp.hasPendingInterrupts()); ++i)
+-				execStep();
++			for(uint32_t i = 0; i < 64 && (d.getPC().toWord() != loopEnd || d.hasPendingInterrupts()); ++i)
++				d.execJit();
+ 
+-			verify(dsp.regs().r[0].var == g_iterations);
++			verify(d.regs().r[0].var == g_iterations);
++			return *taken;
+ 		};
+ 
+ 		// taken after the first iteration
+-		run(0x3300, true);
+-		verify(taken->first == 0x3302 && taken->second == g_iterations - 1);
++		const auto withExit = run(0x3300, true);
++		verify(withExit.first == 0x3302 && withExit.second == g_iterations - 1);
+ 
+ 		// without, the loop ends first
+-		run(0x3340, false);
+-		verify(taken->first == 0x3344);
+-
+-		dsp.getJit().setConfig(oldConfig);
++		const auto withoutExit = run(0x3340, false);
++		verify(withoutExit.first == 0x3344);
+ 	}
+ 
+ 	void JitUnittests::emit(const TWord _opA, TWord _opB, TWord _pc)
+diff --git a/source/dsp56kEmu/memory.cpp b/source/dsp56kEmu/memory.cpp
+index fbf4d365..5dfe2b0f 100644
+--- a/source/dsp56kEmu/memory.cpp
++++ b/source/dsp56kEmu/memory.cpp
+@@ -14,6 +14,15 @@ namespace dsp56k
+ 	constexpr bool g_useInitPattern	= false;
+ 	constexpr TWord g_initPattern	= 0xabcabcab;
+ 
++	// PODSCHEME stage-3 diagnosis: optional full data-memory trace
++	static void traceMemAccess(const DSP* _dsp, const EMemArea _area, const TWord _addr, const TWord _value, const bool _write)
++	{
++		if(!g_memTraceEnabled || !_dsp)
++			return;
++		g_memTrace.push_back(MemTraceEntry{_dsp->getInstructionCounter(), _dsp->getCurrentInstructionPC(), _addr, _value,
++			static_cast<uint8_t>(_area), static_cast<uint8_t>(_write ? 1 : 0)});
++	}
++
+ 	// _____________________________________________________________________________
+ 	// Memory
+ 	//
+@@ -151,7 +160,10 @@ namespace dsp56k
+ 		}
+ */
+ 		if (_offset < size(_area))		// Fix the amazing "write to wrong address" bug
++		{
+ 			m_mem[_area][_offset] = _value & 0x00ffffff;
++			traceMemAccess(m_dsp, _area, _offset, _value & 0x00ffffff, true);
++		}
+ 
+ 		return true;
+ 	}
+@@ -185,6 +197,8 @@ namespace dsp56k
+ 
+ 		const auto res = m_mem[_area][_offset];
+ 
++		traceMemAccess(m_dsp, _area, _offset, res, false);
++
+ #ifdef _DEBUG
+ 		if( res == g_initPattern)
+ 			LOG_ERR_MEM_READ_UNINITIALIZED(_area,_offset);
+diff --git a/source/dsp56kEmu/shi.h b/source/dsp56kEmu/shi.h
+index 57840b43..f11a1040 100644
+--- a/source/dsp56kEmu/shi.h
++++ b/source/dsp56kEmu/shi.h
+@@ -90,6 +90,10 @@ namespace dsp56k
+ 		// true if the DSP has put a fresh word in HTX that no transfer has taken yet
+ 		bool hasTxData() const						{ return !bittest(m_hcsr, HCSR_HTDE); }
+ 
++		// true while a host word is waiting in the receive FIFO. A level-triggered
++		// receive request is only real while this is set (PODSCHEME patch).
++		bool hasRxData() const						{ return bittest(m_hcsr, HCSR_HRNE); }
++
+ 		// The word the next transfer shifts out. A peer that moves a word a byte at
+ 		// a time needs it when the transfer starts, not when exchange() ends it.
+ 		TWord peekTx() const						{ return m_htx; }
+diff --git a/source/dsp56kEmu/unittests.cpp b/source/dsp56kEmu/unittests.cpp
+index a0283285..ec850d0c 100644
+--- a/source/dsp56kEmu/unittests.cpp
++++ b/source/dsp56kEmu/unittests.cpp
+@@ -16,6 +16,13 @@ namespace dsp56k
+ 	{
+ 	}
+ 
++	void UnitTests::enableInterruptSources()
++	{
++		// PODSCHEME (Option C4): ESAI and SHI at IPL 2, IRQA..D and DMA at IPL 2, all enabled.
++		dsp.memWritePeriph(MemArea_X, XIO_IPRC, 0x3fffff);
++		dsp.memWritePeriph(MemArea_X, XIO_IPRP, 0x000f);
++	}
++
+ 	std::string UnitTests::testPeriphAddrStr()
+ 	{
+ 		std::stringstream ss;
+@@ -462,8 +469,18 @@ namespace dsp56k
+ 
+ 		// Serve the four interrupts, so that no later test takes them. Their vectors hold nops, which a fast interrupt
+ 		// runs and returns from
++		//
++		// PODSCHEME (Option C4): the priority model (off by default) takes an interrupt only if
++		// its IPR field enables it - UM DSP56364 Table 4-2: 00 = disabled, 01/10/11 = IPL 0/1/2.
++		// The reset value of IPRP is 0, so the ESAI requests are disabled there until firmware
++		// writes it, as the POD firmware does (IPRP=7: ESAI IPL 2, SHI IPL 0). The model off
++		// ignores the register, so this line changes nothing for the default configuration.
++		dsp.memWritePeriph(MemArea_X, XIO_IPRP, 0x3);		// ESL = 11, ESAI at IPL 2
+ 		for(TWord v = Vba_ESAI_Receive_Data; v <= Vba_ESAI_Transmit_Last_Slot + 1; ++v)
+-			emitToMemory(0, 0, v);
++		{
++			dsp.memWriteP(v, 0);
++			dsp.memWriteP(v + 1, 0);
++		}
+ 		for(TWord i=0; i<8; ++i)
+ 			emitToMemory("nop", 0xe80 + i);
+ 		emitToMemory(0x0c0e88, 0, 0xe88);	// jmp $e88, the JIT runs whole blocks, it has to end somewhere
+@@ -631,6 +648,7 @@ namespace dsp56k
+ 		const auto clockEnabled = clock.isEnabled();
+ 
+ 		dsp.resetHW();
++		enableInterruptSources();
+ 		clock.setEnabled(false);	// the test clocks the receiver itself
+ 
+ 		esai.writeReceiveClockControlRegister(1 << Esai::M_RDC0);		// two slots per frame
+@@ -689,6 +707,7 @@ namespace dsp56k
+ 		auto& shi = peripheralsX.getSHI();
+ 
+ 		dsp.resetHW();
++		enableInterruptSources();
+ 
+ 		verify(shi.read(SHI::HCSR) & (1 << SHI::HCSR_HTDE));
+ 		verify(!dsp.hasPendingInterrupt(Vba_SHI_Transmit_Data));
+@@ -2462,6 +2481,7 @@ namespace dsp56k
+ 		auto& dma = peripheralsX.getDMA();
+ 
+ 		dsp.resetHW();
++		enableInterruptSources();
+ 
+ 		for(TWord i=0; i<20; ++i)
+ 		{
+@@ -2853,7 +2873,8 @@ namespace dsp56k
+ 	*/
+ 	void UnitTests::maskedInterruptKeepsPeripheralsRunning()
+ 	{
+-		dsp.resetHW();									// I1:I0 = 3 after reset, peripheral interrupts are masked
++		dsp.resetHW();
++		enableInterruptSources();									// I1:I0 = 3 after reset, peripheral interrupts are masked
+ 		dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(0)));
+ 
+ 		emitToMemory("inc a", Vba_Host_Receive_Data_Full);
+@@ -2893,7 +2914,8 @@ namespace dsp56k
+ 	*/
+ 	void UnitTests::externalInterruptsWaitForRoom()
+ 	{
+-		dsp.resetHW();									// I1:I0 = 3 after reset, nothing is taken
++		dsp.resetHW();
++		enableInterruptSources();									// I1:I0 = 3 after reset, nothing is taken
+ 		dsp.setALU(false, TReg56(static_cast<TReg56::MyType>(0)));
+ 
+ 		emitToMemory("inc a", Vba_IRQA);
+@@ -2946,7 +2968,8 @@ namespace dsp56k
+ 		const auto oldSource = clock.getClockSource();
+ 		const auto oldCycles = clock.getCyclesPerSample();
+ 
+-		dsp.resetHW();									// I1:I0 = 3 after reset, peripheral interrupts are masked
++		dsp.resetHW();
++		enableInterruptSources();									// I1:I0 = 3 after reset, peripheral interrupts are masked
+ 		verify(!dsp.hasPendingInterrupts());
+ 
+ 		emitToMemory("nop", Vba_ESAI_Transmit_Data);
+@@ -9298,6 +9321,7 @@ namespace dsp56k
+ 		for(const auto& c : cases)
+ 		{
+ 			dsp.resetHW();
++			enableInterruptSources();		// the priority model takes IRQA only if IPRC enables it
+ 			dsp.setALU(true, TReg56(static_cast<TReg56::MyType>(3)));
+ 			for(auto r = 0; r < 6; ++r)
+ 				dsp.regs().r[r].var = 0;
+diff --git a/source/dsp56kEmu/unittests.h b/source/dsp56kEmu/unittests.h
+index 2194a7ed..37463d98 100644
+--- a/source/dsp56kEmu/unittests.h
++++ b/source/dsp56kEmu/unittests.h
+@@ -47,6 +47,12 @@ namespace  dsp56k
+ 		// the same address as assembler operand text, so it is only written down in one place
+ 		static std::string testPeriphAddrStr();
+ 
++		// PODSCHEME (Option C4): the interrupt tests below drive peripheral interrupts, so the
++		// interrupt priority registers have to enable those sources (UM DSP56364 Table 4-2:
++		// 00 = disabled). Reset leaves them at 0, which is also the state the priority model
++		// reads; the model off (the default) ignores them, so this is a no-op there.
++		void enableInterruptSources();
++
+ 		void runAllTests();
+ 
+ 		void conditionCodes();

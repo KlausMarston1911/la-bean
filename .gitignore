@@ -1,0 +1,19 @@
+/build*/
+/out*/
+.vs/
+*.user
+CMakeUserPresets.json
+
+# Never in this repository: firmware and anything made from it
+*.mpf
+*.syx
+*.mid
+*.bin
+decoded*
+
+# Logs, crash reports, recordings
+La BEAN debug/
+*.dmp
+*.log
+*.wav
+*.pdb
