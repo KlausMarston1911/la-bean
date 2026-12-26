@@ -1871,6 +1871,14 @@ void PodAudioProcessor::sendMidiProgram(int program)
 void PodAudioProcessor::readBackHiddenValues()
 {
     if (!m_engine) return;
+    // C62: the follow has the exact value (the POD's own settings, C31/C37), and this guess, the nearest
+    // of 11 steps, overwrote it: after a preset change by the title bar, the list or the host the decay
+    // showed 6.0 for 7.9. The guess is only for a run without the follow (PODSCHEME_NO_FOLLOW).
+    if (m_followEnabled)
+    {
+        m_ccSync.fetch_or(1u << 7, std::memory_order_relaxed);    // C29: known, as after the read-back
+        return;
+    }
     juce::uint32 v = 0;
     if (!m_engine->lastDspWrite(0xC6, v)) return;
     static const juce::uint32 kDecayCoeff[11] = {

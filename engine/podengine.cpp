@@ -97,6 +97,7 @@ static char segToChar(uint8_t _s)
     case 0x07: return '7';
     case 0x7F: return '8';
     case 0x6F: return '9';
+    case 0x67: return '9';                 // the POD's own 9 has no bottom bar (C63)
     case 0x73: return 'P';
     case 0x5C: return 'o';
     case 0x5E: return 'd';

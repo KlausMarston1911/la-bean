@@ -7,7 +7,7 @@
 #   build/plugin/LaBEAN_artefacts/Release/VST3/La BEAN.vst3
 #   build/plugin/LaBEAN_artefacts/Release/Standalone/La BEAN.exe
 cmake_minimum_required(VERSION 3.22)
-project(LaBEAN VERSION 1.0.0 LANGUAGES C CXX)
+project(LaBEAN VERSION 1.0.1 LANGUAGES C CXX)
 
 if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "La BEAN builds with Visual Studio 2022 for x64 only.")
