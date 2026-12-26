@@ -2,7 +2,7 @@
 
 A guitar amp and effects plugin in the shape of a bean, for Windows (VST3 and standalone app).
 
-![La BEAN's window](docs/window.jpg)
+![La BEAN's window, stepping through eight presets](docs/presets.gif)
 
 La BEAN doesn't imitate a sound with new code. It emulates the two chips inside a 2006 bean-shaped guitar
 modeller, and that unit's own software runs on them: every knob, button, lamp and preset works because the real
