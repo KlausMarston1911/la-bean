@@ -369,6 +369,11 @@ private:
     // preset's values); the audio thread fires it once the restarted engine has settled.
     std::atomic<bool> m_resendPending{false};
     std::atomic<juce::int64> m_resendAtMs{0};
+    // C65: the slots this re-send leaves out (bit i = slot i). The POD switches its delay on when it is
+    // told a delay level, so a sound whose delay is off isn't told its delay settings again.
+    std::atomic<juce::uint32> m_resendSkip{0};
+    static constexpr juce::uint32 kDelaySlots = (1u << 1) | (1u << 3);   // feedback and level
+    static juce::uint32 resendSkipFor(const std::vector<uint8_t>& dump);
     // C29 Step 2: which CC slots are known to match the firmware (bit i = slot i). Set when a CC for
     // the slot goes out, when the follow handles a report for it, and by the decay read-back;
     // cleared by a program change (the preset loads silently) and by an engine (re)start; carried in

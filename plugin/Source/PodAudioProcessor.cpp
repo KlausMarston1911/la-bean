@@ -494,6 +494,9 @@ void PodAudioProcessor::startEngine()
         // C31: with a saved edit buffer, the message thread runs the restore steps first (program,
         // compare, load) and arms the CC re-send itself when they are done.
         m_resendAfterDump = resend;
+        // C65: without a saved edit buffer only the effect knob tells whether the sound has a delay
+        // (positions 9 to 16); with one, runRestoreSteps looks at the POD's own switch.
+        m_resendSkip.store(m_fxParam != nullptr && m_fxParam->load() < 7.5f ? kDelaySlots : 0u, std::memory_order_release);
         m_dumpStage.store(resend && haveDump ? 1 : 0, std::memory_order_release);
         m_resendPending.store(resend && !haveDump, std::memory_order_release);
         std::fprintf(stderr, "[plugin] state: restore -> mask 0x%04X, re-sent after settle\n",
@@ -858,6 +861,7 @@ void PodAudioProcessor::serviceGesture(int n)
             // slot whose parameter was never applied (a default the user never set) stays out, so
             // the preset's own value is not overwritten after a reload.
             if ((m_ccSync.load(std::memory_order_relaxed) & (1u << i)) == 0) continue;
+            if ((m_resendSkip.load(std::memory_order_acquire) & (1u << i)) != 0) continue;   // C65
             const float v = p->load();
             m_appliedHidden[i] = v;
             m_ccValue[i] = ccValueFor(i, v);
@@ -2646,6 +2650,7 @@ void PodAudioProcessor::runRestoreSteps(double now)
             return;
         }
         if (!dump.empty()) sendEditDump(dump);
+        m_resendSkip.store(resendSkipFor(dump), std::memory_order_release);   // C65
         m_dumpStageMs = now;
         m_dumpStage.store(4, std::memory_order_release);
         std::fprintf(stderr, "[plugin] restore: edit buffer loaded (%d bytes)\n", int(dump.size()));
@@ -2674,6 +2679,14 @@ bool PodAudioProcessor::decodePatch(const std::vector<uint8_t>& dump, std::array
     for (int k = 0; k < kPatchBytes; ++k)
         patch[size_t(k)] = (int(dump[size_t(8 + 2 * k)]) << 4) | int(dump[size_t(9 + 2 * k)]);
     return true;
+}
+
+// C65: b3 is the POD's delay switch. A tester's projects came back with the delay on: the re-send after
+// the load told the POD the delay level, and that switches the delay on (hosttest --delay-off).
+juce::uint32 PodAudioProcessor::resendSkipFor(const std::vector<uint8_t>& dump)
+{
+    std::array<int, kPatchBytes> p;
+    return decodePatch(dump, p) && p[3] == 0 ? kDelaySlots : 0u;
 }
 
 // A pot's byte, measured (hosttest --c32-encode): the firmware writes byte = round(adc / 16) of
@@ -3119,6 +3132,7 @@ void PodAudioProcessor::followEditBuffer()
     if (std::exchange(m_fineActive, false) && m_fineSync != 0)
     {
         m_ccSync.store(m_fineSync, std::memory_order_release);
+        m_resendSkip.store(p[3] == 0 ? kDelaySlots : 0u, std::memory_order_release);   // C65
         m_resendAtMs.store(static_cast<juce::int64>(nowMs) + 300, std::memory_order_relaxed);
         m_resendPending.store(true, std::memory_order_release);
     }
